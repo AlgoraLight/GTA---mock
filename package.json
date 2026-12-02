@@ -1,0 +1,32 @@
+{
+  "name": "neon-bay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "NEON BAY —— 浏览器中的 GTA 风格 3D 开放世界游戏（TypeScript + Three.js，全程序化生成）",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run typecheck && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "smoke": "node tools/smoke.mjs",
+    "smoke:dist": "node tools/smoke.mjs --dist"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/three": "^0.187.0",
+    "playwright-core": "^1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}
