@@ -15,6 +15,8 @@ export interface NightUniforms {
   /** 玻璃幕墙反射的天空色与地面色 */
   uSkyTint: { value: THREE.Color };
   uGroundTint: { value: THREE.Color };
+  /** 游戏时间（秒），警灯闪烁等周期性效果用 */
+  uTime: { value: number };
 }
 
 export function createNightUniforms(): NightUniforms {
@@ -22,6 +24,7 @@ export function createNightUniforms(): NightUniforms {
     uNight: { value: 0 },
     uSkyTint: { value: new THREE.Color(0x9fc8ec) },
     uGroundTint: { value: new THREE.Color(0x5a5f66) },
+    uTime: { value: 0 },
   };
 }
 

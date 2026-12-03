@@ -131,13 +131,14 @@ export class PropView {
   private readonly meshes = new Map<PropType, THREE.InstancedMesh>();
   private readonly lampGlow: THREE.InstancedMesh | null = null;
   private readonly pools: THREE.InstancedMesh | null = null;
+  private readonly dummy = new THREE.Object3D();
 
   constructor(props: readonly Prop[], city: GroundData, materials: StaticMaterials, glowTexture: THREE.Texture) {
     this.group.name = 'props';
+    const dummy = this.dummy;
     const counts = new Map<PropType, number>();
     for (const prop of props) counts.set(prop.type, (counts.get(prop.type) ?? 0) + 1);
 
-    const dummy = new THREE.Object3D();
     const slots = new Map<PropType, number>();
     let lampCount = 0;
     for (const prop of props) {
@@ -239,6 +240,29 @@ export class PropView {
       this.pools.setMatrixAt(index, HIDDEN_MATRIX);
       this.pools.instanceMatrix.needsUpdate = true;
     }
+  }
+
+  /** 被撞动的道具：按世界给出的新位置与姿态更新实例。路灯倒下后灯头与地面光斑一并熄灭 */
+  applyKnock(prop: { type: PropType; slot: number; x: number; y: number; z: number; yaw: number; scale: number; tilt: number }): void {
+    const mesh = this.meshes.get(prop.type);
+    if (!mesh) return;
+    if (prop.type === 'lamp') {
+      if (this.lampGlow) {
+        this.lampGlow.setMatrixAt(prop.slot, HIDDEN_MATRIX);
+        this.lampGlow.instanceMatrix.needsUpdate = true;
+      }
+      if (this.pools) {
+        this.pools.setMatrixAt(prop.slot, HIDDEN_MATRIX);
+        this.pools.instanceMatrix.needsUpdate = true;
+      }
+    }
+    const dummy = this.dummy;
+    dummy.position.set(prop.x, prop.y, prop.z);
+    dummy.rotation.set(prop.tilt, prop.yaw, 0);
+    dummy.scale.setScalar(prop.scale);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(prop.slot, dummy.matrix);
+    mesh.instanceMatrix.needsUpdate = true;
   }
 
   /** 夜间程度 0–1，决定路灯光斑的强度 */

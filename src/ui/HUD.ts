@@ -1,0 +1,576 @@
+import { HALF_CORRIDOR, ROAD, gridX } from '@/world/constants';
+import { LAND_RECTS, MAP_BOUNDS } from '@/world/layout';
+import type { CityData } from '@/world/types';
+
+/**
+ * 界面：HUD、雷达、全图、标题画面与暂停菜单。
+ * 文字和菜单用 DOM + CSS；雷达与全图用 Canvas 2D，底图在城市生成时一次性画到离屏画布上，每帧只做旋转裁剪和标记绘制。
+ */
+
+export interface Blip {
+  x: number;
+  z: number;
+  color: string;
+  /** 相对默认大小的倍率 */
+  size?: number;
+  /** 画成方块而不是圆点 */
+  square?: boolean;
+}
+
+const CSS = `
+#ui-root { font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif; color: #fff; }
+#ui-root * { box-sizing: border-box; }
+.nb-display { font-family: Impact, 'Arial Black', 'Microsoft YaHei', sans-serif; letter-spacing: 0.03em; }
+#hud { position: absolute; inset: 0; }
+#radar-wrap { position: absolute; left: 22px; bottom: 22px; width: 300px; }
+#radar { display: block; width: 300px; height: 190px; border-radius: 24px; box-shadow: 0 0 0 3px rgba(0,0,0,0.55); }
+#bars { display: flex; gap: 6px; margin: 8px 10px 0; }
+#bars .bar { flex: 1; height: 9px; border-radius: 5px; background: rgba(0,0,0,0.6); overflow: hidden; }
+#bars .bar i { display: block; height: 100%; width: 100%; border-radius: 5px; transition: width 0.2s; }
+#bar-health i { background: #67c46a; }
+#bar-armor i { background: #58a6ff; }
+#topright { position: absolute; right: 26px; top: 20px; text-align: right; text-shadow: 0 2px 0 #000, 0 0 6px rgba(0,0,0,0.8); }
+#money { font-size: 34px; line-height: 1.05; color: #7fe08a; }
+#stars { font-size: 26px; line-height: 1.1; color: #3a3a3a; letter-spacing: 0.06em; }
+#stars.lit { color: #ffd23f; }
+#stars.blink { animation: nb-blink 0.6s steps(2) infinite; }
+#timer { font-size: 30px; color: #ffd23f; display: none; }
+#weapon { margin-top: 4px; font-size: 20px; color: #e9e9e2; }
+#weapon .ammo { font-family: Consolas, 'Courier New', monospace; font-size: 22px; }
+#weapon .reload { color: #ffd23f; font-size: 16px; }
+#bottomright { position: absolute; right: 26px; bottom: 22px; text-align: right; text-shadow: 0 2px 0 #000, 0 0 6px rgba(0,0,0,0.8); }
+#area { font-size: 34px; font-style: italic; color: #ffd79a; opacity: 0; transition: opacity 0.8s; }
+#mission-title { font-size: 30px; font-style: italic; color: #ffd23f; opacity: 0; transition: opacity 0.6s; }
+#clock { font-size: 22px; margin-top: 4px; }
+#speed { font-size: 22px; color: #cfd8e3; display: none; }
+#objective { position: absolute; left: 50%; bottom: 56px; transform: translateX(-50%); max-width: 60%; text-align: center; font-size: 20px; color: #ffe37a; text-shadow: 0 2px 0 #000, 0 0 6px rgba(0,0,0,0.85); }
+#subtitle { position: absolute; left: 50%; bottom: 110px; transform: translateX(-50%); max-width: 70%; text-align: center; font-size: 21px; line-height: 1.45; color: #f2f2f2; text-shadow: 0 2px 0 #000, 0 0 6px #000; }
+#subtitle b { color: #8fd3ff; font-weight: 600; }
+#prompt { position: absolute; left: 50%; bottom: 150px; transform: translateX(-50%); font-size: 19px; color: #fff; background: rgba(0,0,0,0.55); padding: 6px 14px; border-radius: 6px; }
+#prompt:empty, #objective:empty, #subtitle:empty { display: none; }
+#notes { position: absolute; left: 22px; bottom: 250px; width: 340px; }
+.note { margin-top: 6px; padding: 7px 12px; font-size: 16px; background: rgba(0,0,0,0.62); border-left: 4px solid #ffd23f; border-radius: 4px; animation: nb-slide 0.25s ease-out; }
+.note.money { border-left-color: #67c46a; }
+.note.wanted { border-left-color: #ff4a4a; }
+#crosshair { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; display: none; }
+#crosshair::before, #crosshair::after { content: ''; position: absolute; background: #fff; box-shadow: 0 0 3px #000; }
+#crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
+#crosshair::after { left: 0; top: 8px; width: 18px; height: 2px; }
+#big { position: absolute; left: 0; right: 0; top: 36%; text-align: center; opacity: 0; transition: opacity 0.5s; text-shadow: 0 4px 0 #000, 0 0 18px rgba(0,0,0,0.9); }
+#big-main { font-size: 92px; line-height: 1.05; }
+#big-sub { font-size: 26px; color: #e9e9e2; }
+#damage { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(ellipse at center, rgba(255,0,0,0) 45%, rgba(200,0,0,0.55) 100%); opacity: 0; }
+#letterbox i { position: absolute; left: 0; right: 0; height: 0; background: #000; transition: height 0.5s; }
+#letterbox i.top { top: 0; }
+#letterbox i.bottom { bottom: 0; }
+#letterbox.on i { height: 11%; }
+.screen { position: absolute; inset: 0; display: none; pointer-events: auto; }
+.screen.on { display: block; }
+#title { background: linear-gradient(180deg, rgba(6,8,18,0.25) 0%, rgba(6,8,18,0.05) 40%, rgba(6,8,18,0.78) 100%); }
+#title .logo { position: absolute; left: 60px; top: 9%; font-size: 128px; line-height: 0.95; color: #fff; background: linear-gradient(180deg, #ffe29a 0%, #ff8a5c 48%, #ff4fa3 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; filter: drop-shadow(0 6px 0 rgba(0,0,0,0.75)); }
+#title .tag { position: absolute; left: 64px; top: calc(9% + 250px); font-size: 30px; color: #dfe8f5; text-shadow: 0 2px 0 #000; }
+#title .menu { position: absolute; left: 64px; bottom: 12%; display: flex; flex-direction: column; gap: 10px; }
+.panel { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 360px; padding: 26px 34px; background: rgba(8,10,20,0.9); border-radius: 12px; box-shadow: 0 10px 40px rgba(0,0,0,0.6); }
+.panel h2 { margin: 0 0 14px; font-size: 30px; color: #ffd23f; }
+.menu { display: flex; flex-direction: column; gap: 8px; }
+.nb-btn { font: inherit; font-size: 22px; text-align: left; color: #e9edf5; background: rgba(255,255,255,0.06); border: 0; border-left: 5px solid transparent; padding: 10px 18px; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+.nb-btn:hover, .nb-btn:focus { background: rgba(255,210,63,0.16); border-left-color: #ffd23f; outline: none; }
+.controls { font-size: 17px; line-height: 1.7; color: #cfd8e3; columns: 2; column-gap: 34px; }
+.controls b { color: #fff; font-weight: 600; }
+#map { background: rgba(6,8,18,0.94); }
+#map canvas { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
+#map .hint { position: absolute; left: 24px; top: 20px; font-size: 18px; color: #cfd8e3; }
+#fade { position: absolute; inset: 0; background: #000; opacity: 0; pointer-events: none; transition: opacity 0.6s; }
+@keyframes nb-blink { 50% { opacity: 0.15; } }
+@keyframes nb-slide { from { transform: translateX(-20px); opacity: 0; } }
+`;
+
+const CONTROLS = `
+<div class="controls">
+<div><b>W A S D</b> 移动 / 驾驶</div><div><b>鼠标</b> 视角</div>
+<div><b>Shift</b> 冲刺</div><div><b>空格</b> 跳跃 / 手刹</div>
+<div><b>左键</b> 出拳 / 射击</div><div><b>右键</b> 瞄准（车内为向后看）</div>
+<div><b>滚轮 / 1–5</b> 切换武器</div><div><b>R</b> 换弹</div>
+<div><b>F</b> 上车 / 抢车 / 下车</div><div><b>H</b> 喇叭</div>
+<div><b>E</b> 互动（商店、安全屋）</div><div><b>M / Tab</b> 地图</div>
+<div><b>Esc</b> 暂停</div><div><b>F5</b> 快速存档</div>
+</div>`;
+
+const HUD_HTML = `
+<div id="hud" style="display:none">
+  <div id="radar-wrap"><canvas id="radar" width="300" height="190"></canvas>
+    <div id="bars"><div class="bar" id="bar-health"><i></i></div><div class="bar" id="bar-armor"><i style="width:0"></i></div></div>
+  </div>
+  <div id="topright">
+    <div id="money" class="nb-display">$00250</div>
+    <div id="stars" class="nb-display">★★★★★</div>
+    <div id="timer" class="nb-display"></div>
+    <div id="weapon"><span id="weapon-name"></span> <span class="ammo" id="ammo"></span></div>
+  </div>
+  <div id="bottomright">
+    <div id="mission-title" class="nb-display"></div>
+    <div id="area" class="nb-display"></div>
+    <div id="clock" class="nb-display"></div>
+    <div id="speed" class="nb-display"></div>
+  </div>
+  <div id="notes"></div>
+  <div id="prompt"></div>
+  <div id="subtitle"></div>
+  <div id="objective"></div>
+  <div id="crosshair"></div>
+  <div id="big"><div id="big-main" class="nb-display"></div><div id="big-sub"></div></div>
+  <div id="damage"></div>
+  <div id="letterbox"><i class="top"></i><i class="bottom"></i></div>
+</div>
+<div id="title" class="screen">
+  <div class="logo nb-display">NEON<br>BAY</div>
+  <div class="tag">霓虹湾 · 开放世界犯罪动作游戏</div>
+  <div class="menu">
+    <button class="nb-btn" id="btn-new">开始新游戏</button>
+    <button class="nb-btn" id="btn-continue">继续游戏</button>
+    <button class="nb-btn" id="btn-help">操作说明</button>
+  </div>
+</div>
+<div id="pause" class="screen">
+  <div class="panel">
+    <h2 class="nb-display">已暂停</h2>
+    <div class="menu">
+      <button class="nb-btn" id="btn-resume">继续</button>
+      <button class="nb-btn" id="btn-map">地图</button>
+      <button class="nb-btn" id="btn-pause-help">操作说明</button>
+      <button class="nb-btn" id="btn-quit">回到标题</button>
+    </div>
+  </div>
+</div>
+<div id="help" class="screen">
+  <div class="panel"><h2 class="nb-display">操作说明</h2>${CONTROLS}
+    <div class="menu" style="margin-top:18px"><button class="nb-btn" id="btn-help-back">返回</button></div>
+  </div>
+</div>
+<div id="map" class="screen"><div class="hint">按 M 或 Esc 关闭地图</div><canvas id="mapcanvas"></canvas></div>
+<div id="fade"></div>`;
+
+function el<T extends HTMLElement = HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`ui element #${id} is missing`);
+  return node as T;
+}
+
+/** 圆角矩形路径 */
+function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+export class HUD {
+  private readonly mapCanvas: HTMLCanvasElement;
+  private readonly mapScale = 1.4;
+  private readonly radar!: HTMLCanvasElement;
+  private readonly mapView!: HTMLCanvasElement;
+  private readonly money!: HTMLElement;
+  private readonly stars!: HTMLElement;
+  private readonly timer!: HTMLElement;
+  private readonly weaponName!: HTMLElement;
+  private readonly ammo!: HTMLElement;
+  private readonly healthBar!: HTMLElement;
+  private readonly armorBar!: HTMLElement;
+  private readonly objective!: HTMLElement;
+  private readonly prompt!: HTMLElement;
+  private readonly subtitle!: HTMLElement;
+  private readonly notes!: HTMLElement;
+  private readonly area!: HTMLElement;
+  private readonly missionTitle!: HTMLElement;
+  private readonly clock!: HTMLElement;
+  private readonly speed!: HTMLElement;
+  private readonly crosshair!: HTMLElement;
+  private readonly big!: HTMLElement;
+  private readonly bigMain!: HTMLElement;
+  private readonly bigSub!: HTMLElement;
+  private readonly damage!: HTMLElement;
+  private readonly letterboxNode!: HTMLElement;
+  private readonly fadeNode!: HTMLElement;
+  private readonly hud!: HTMLElement;
+  private readonly title!: HTMLElement;
+  private readonly pause!: HTMLElement;
+  private readonly help!: HTMLElement;
+  private readonly map!: HTMLElement;
+  private areaTimer = 0;
+  private titleTimer = 0;
+  private bigTimer = 0;
+  private damageOpacity = 0;
+  private lastStars = -1;
+  private blinking = false;
+  private clockText = '';
+  private lastHealth = 100;
+  private readonly noteTimers: { node: HTMLElement; left: number }[] = [];
+
+  constructor(root: HTMLElement, private readonly city: CityData) {
+    const style = document.createElement('style');
+    style.textContent = CSS;
+    document.head.appendChild(style);
+    root.innerHTML = HUD_HTML;
+    this.radar = el<HTMLCanvasElement>('radar');
+    this.mapView = el<HTMLCanvasElement>('mapcanvas');
+    this.money = el('money');
+    this.stars = el('stars');
+    this.timer = el('timer');
+    this.weaponName = el('weapon-name');
+    this.ammo = el('ammo');
+    this.objective = el('objective');
+    this.prompt = el('prompt');
+    this.subtitle = el('subtitle');
+    this.notes = el('notes');
+    this.area = el('area');
+    this.missionTitle = el('mission-title');
+    this.clock = el('clock');
+    this.speed = el('speed');
+    this.crosshair = el('crosshair');
+    this.big = el('big');
+    this.bigMain = el('big-main');
+    this.bigSub = el('big-sub');
+    this.damage = el('damage');
+    this.letterboxNode = el('letterbox');
+    this.fadeNode = el('fade');
+    this.hud = el('hud');
+    this.title = el('title');
+    this.pause = el('pause');
+    this.help = el('help');
+    this.map = el('map');
+    this.healthBar = el('bar-health').querySelector('i') as HTMLElement;
+    this.armorBar = el('bar-armor').querySelector('i') as HTMLElement;
+    this.mapCanvas = this.buildMap();
+  }
+
+  /** 画一张全城的底图：水域、陆地、街区、公园、沙滩、道路、大桥与栈桥 */
+  private buildMap(): HTMLCanvasElement {
+    const s = this.mapScale;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil((MAP_BOUNDS.maxX - MAP_BOUNDS.minX) * s);
+    canvas.height = Math.ceil((MAP_BOUNDS.maxZ - MAP_BOUNDS.minZ) * s);
+    const ctx = canvas.getContext('2d')!;
+    const px = (x: number): number => (x - MAP_BOUNDS.minX) * s;
+    const pz = (z: number): number => (z - MAP_BOUNDS.minZ) * s;
+    ctx.fillStyle = '#3f6f8f';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    for (const rect of LAND_RECTS) {
+      ctx.fillStyle = '#cfc9bd';
+      ctx.fillRect(px(rect.x0), pz(rect.z0), (rect.x1 - rect.x0) * s, (rect.z1 - rect.z0) * s);
+    }
+    // 屏障岛海滨大道以东的沙滩
+    const island = LAND_RECTS[1];
+    const beachX = gridX(14) + HALF_CORRIDOR;
+    ctx.fillStyle = '#e6dcb4';
+    ctx.fillRect(px(beachX), pz(island.z0), (island.x1 - beachX) * s, (island.z1 - island.z0) * s);
+    for (const block of this.city.blocks) {
+      if (block.i >= 14) continue;
+      ctx.fillStyle = block.kind === 'park' ? '#86b574' : '#b9b2a5';
+      ctx.fillRect(px(block.x0), pz(block.z0), (block.x1 - block.x0) * s, (block.z1 - block.z0) * s);
+    }
+    const net = this.city.roadNetwork;
+    ctx.strokeStyle = '#f6f4ee';
+    ctx.lineWidth = ROAD * s;
+    ctx.lineCap = 'butt';
+    for (const edge of net.edges) {
+      const a = net.nodes[edge.a];
+      const b = net.nodes[edge.b];
+      ctx.beginPath();
+      ctx.moveTo(px(a.x), pz(a.z));
+      ctx.lineTo(px(b.x), pz(b.z));
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#d9b98c';
+    ctx.lineWidth = 15 * s;
+    for (const zone of this.city.elevated) {
+      if (zone.id !== 'pier') continue;
+      ctx.beginPath();
+      ctx.moveTo(px(zone.x0), pz(zone.z));
+      ctx.lineTo(px(zone.x1), pz(zone.z));
+      ctx.stroke();
+    }
+    return canvas;
+  }
+
+  private setScreen(node: HTMLElement, on: boolean): void {
+    node.classList.toggle('on', on);
+  }
+
+  showHud(on: boolean): void {
+    this.hud.style.display = on ? '' : 'none';
+  }
+
+  showTitle(on: boolean, hasSave = false): void {
+    this.setScreen(this.title, on);
+    el('btn-continue').style.display = hasSave ? '' : 'none';
+    this.showHud(!on);
+  }
+
+  showPause(on: boolean): void {
+    this.setScreen(this.pause, on);
+  }
+
+  showHelp(on: boolean): void {
+    this.setScreen(this.help, on);
+  }
+
+  fade(opacity: number): void {
+    this.fadeNode.style.opacity = String(opacity);
+  }
+
+  bind(actions: { new: () => void; continue: () => void; help: () => void; resume: () => void; map: () => void; quit: () => void }): void {
+    el('btn-new').onclick = actions.new;
+    el('btn-continue').onclick = actions.continue;
+    el('btn-help').onclick = actions.help;
+    el('btn-pause-help').onclick = actions.help;
+    el('btn-help-back').onclick = actions.help;
+    el('btn-resume').onclick = actions.resume;
+    el('btn-map').onclick = actions.map;
+    el('btn-quit').onclick = actions.quit;
+  }
+
+  setMoney(amount: number): void {
+    this.money.textContent = '$' + String(Math.max(0, Math.round(amount))).padStart(5, '0');
+  }
+
+  setStars(stars: number, blinking: boolean): void {
+    if (stars !== this.lastStars) {
+      this.stars.textContent = '★'.repeat(stars) + '☆'.repeat(5 - stars);
+      this.stars.classList.toggle('lit', stars > 0);
+      this.lastStars = stars;
+    }
+    if (blinking !== this.blinking) {
+      this.stars.classList.toggle('blink', blinking);
+      this.blinking = blinking;
+    }
+  }
+
+  setWeapon(label: string, clip: number, reserve: number, reloadProgress: number): void {
+    this.weaponName.textContent = label;
+    if (reloadProgress >= 0) this.ammo.innerHTML = `<span class="reload">换弹中 ${'▌'.repeat(1 + Math.floor(reloadProgress * 6))}</span>`;
+    else this.ammo.textContent = reserve < 0 ? '' : `${clip} / ${reserve}`;
+  }
+
+  setVitals(health: number, maxHealth: number, armor: number, dt: number): void {
+    const ratio = Math.max(0, health / maxHealth);
+    this.healthBar.style.width = `${ratio * 100}%`;
+    this.healthBar.style.background = ratio < 0.25 ? '#e5534b' : '#67c46a';
+    this.armorBar.style.width = `${Math.max(0, Math.min(100, armor))}%`;
+    if (health < this.lastHealth - 0.5) this.damageOpacity = Math.min(1, this.damageOpacity + (this.lastHealth - health) * 0.05 + 0.25);
+    this.lastHealth = health;
+    this.damageOpacity = Math.max(0, this.damageOpacity - dt * 0.9);
+    this.damage.style.opacity = String(Math.min(0.9, this.damageOpacity));
+  }
+
+  setObjective(text: string): void {
+    if (this.objective.textContent !== text) this.objective.textContent = text;
+  }
+
+  setTimer(seconds: number | null): void {
+    this.timer.style.display = seconds === null ? 'none' : '';
+    if (seconds !== null) this.timer.textContent = `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+  }
+
+  setPrompt(text: string): void {
+    if (this.prompt.textContent !== text) this.prompt.textContent = text;
+  }
+
+  setSubtitle(speaker: string, text: string): void {
+    this.subtitle.innerHTML = speaker ? `<b>${speaker}</b>：${text}` : text;
+  }
+
+  setCrosshair(visible: boolean): void {
+    this.crosshair.style.display = visible ? '' : 'none';
+  }
+
+  /** 进入新的区域时淡入区域名 */
+  setArea(name: string): void {
+    if (this.area.textContent !== name) {
+      this.area.textContent = name;
+      this.areaTimer = 4;
+    }
+  }
+
+  showMissionTitle(title: string): void {
+    this.missionTitle.textContent = title;
+    this.titleTimer = 5;
+  }
+
+  setClock(hour: number): void {
+    const text = `${String(Math.floor(hour)).padStart(2, '0')}:${String(Math.floor((hour % 1) * 60)).padStart(2, '0')}`;
+    if (text !== this.clockText) {
+      this.clockText = text;
+      this.clock.textContent = text;
+    }
+  }
+
+  setSpeed(kmh: number | null): void {
+    this.speed.style.display = kmh === null ? 'none' : '';
+    if (kmh !== null) this.speed.textContent = `${Math.round(kmh)} km/h`;
+  }
+
+  /** 通知（左下角，雷达上方） */
+  notify(text: string, kind = ''): void {
+    const node = document.createElement('div');
+    node.className = `note ${kind}`;
+    node.textContent = text;
+    this.notes.appendChild(node);
+    this.noteTimers.push({ node, left: 5 });
+    while (this.noteTimers.length > 5) {
+      this.noteTimers.shift()!.node.remove();
+    }
+  }
+
+  /** 屏幕中央的大字，例如 WASTED */
+  showBig(main: string, sub: string, color: string, seconds: number): void {
+    this.bigMain.textContent = main;
+    this.bigMain.style.color = color;
+    this.bigSub.textContent = sub;
+    this.big.style.opacity = '1';
+    this.bigTimer = seconds;
+  }
+
+  letterbox(on: boolean): void {
+    this.letterboxNode.classList.toggle('on', on);
+  }
+
+  /** 每帧推进界面上的计时：通知的消失、区域名与大字的淡出 */
+  tick(dt: number): void {
+    for (let i = this.noteTimers.length - 1; i >= 0; i--) {
+      const note = this.noteTimers[i];
+      note.left -= dt;
+      if (note.left <= 0) {
+        note.node.remove();
+        this.noteTimers.splice(i, 1);
+      }
+    }
+    this.areaTimer = Math.max(0, this.areaTimer - dt);
+    this.area.style.opacity = String(Math.min(1, this.areaTimer));
+    this.titleTimer = Math.max(0, this.titleTimer - dt);
+    this.missionTitle.style.opacity = String(Math.min(1, this.titleTimer));
+    this.bigTimer = Math.max(0, this.bigTimer - dt);
+    this.big.style.opacity = this.bigTimer > 0 ? '1' : '0';
+  }
+
+  /**
+   * 雷达：以玩家为中心、随视角旋转的小地图。
+   * range 是从中心到雷达边缘对应的米数。
+   */
+  drawRadar(x: number, z: number, yaw: number, range: number, blips: readonly Blip[]): void {
+    const canvas = this.radar;
+    const ctx = canvas.getContext('2d')!;
+    const w = canvas.width;
+    const h = canvas.height;
+    const cx = w / 2;
+    const cy = h * 0.62;
+    const radius = w / 2 - 6;
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    roundRect(ctx, 0, 0, w, h, 24);
+    ctx.clip();
+    ctx.fillStyle = '#274557';
+    ctx.fillRect(0, 0, w, h);
+    const k = radius / range / this.mapScale;
+    ctx.translate(cx, cy);
+    ctx.rotate(yaw);
+    ctx.scale(k, k);
+    ctx.translate(-(x - MAP_BOUNDS.minX) * this.mapScale, -(z - MAP_BOUNDS.minZ) * this.mapScale);
+    ctx.drawImage(this.mapCanvas, 0, 0);
+    ctx.restore();
+
+    const cos = Math.cos(yaw);
+    const sin = Math.sin(yaw);
+    for (const blip of blips) {
+      const dx = blip.x - x;
+      const dz = blip.z - z;
+      let rx = (dx * cos - dz * sin) * (radius / range);
+      let ry = (dx * sin + dz * cos) * (radius / range);
+      // 超出雷达的目标贴在边缘上
+      const length = Math.hypot(rx, ry);
+      const limit = radius - 7;
+      if (length > limit) {
+        rx *= limit / length;
+        ry *= limit / length;
+      }
+      const size = 5 * (blip.size ?? 1);
+      ctx.fillStyle = blip.color;
+      ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+      ctx.lineWidth = 1.5;
+      if (blip.square) {
+        ctx.fillRect(cx + rx - size, cy + ry - size, size * 2, size * 2);
+        ctx.strokeRect(cx + rx - size, cy + ry - size, size * 2, size * 2);
+      } else {
+        ctx.beginPath();
+        ctx.arc(cx + rx, cy + ry, size, 0, 6.2832);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    // 北向指示
+    const nx = sin;
+    const ny = -cos;
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('N', cx + nx * (radius - 13), Math.max(11, Math.min(h - 11, cy + ny * (radius - 13))));
+    // 玩家：雷达正中朝上的箭头
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 9);
+    ctx.lineTo(cx + 7, cy + 7);
+    ctx.lineTo(cx, cy + 3);
+    ctx.lineTo(cx - 7, cy + 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  /** 全图：整张底图缩放到窗口大小，标出玩家与各个标记 */
+  drawMap(x: number, z: number, yaw: number, blips: readonly Blip[]): void {
+    const canvas = this.mapView;
+    const pad = 40;
+    const availW = Math.max(320, window.innerWidth - pad * 2);
+    const availH = Math.max(240, window.innerHeight - pad * 2);
+    const k = Math.min(availW / this.mapCanvas.width, availH / this.mapCanvas.height);
+    canvas.width = Math.floor(this.mapCanvas.width * k);
+    canvas.height = Math.floor(this.mapCanvas.height * k);
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(this.mapCanvas, 0, 0, canvas.width, canvas.height);
+    const px = (wx: number): number => (wx - MAP_BOUNDS.minX) * this.mapScale * k;
+    const pz = (wz: number): number => (wz - MAP_BOUNDS.minZ) * this.mapScale * k;
+    for (const blip of blips) {
+      ctx.fillStyle = blip.color;
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(px(blip.x), pz(blip.z), 6 * (blip.size ?? 1), 0, 6.2832);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.save();
+    ctx.translate(px(x), pz(z));
+    ctx.rotate(yaw);
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -11);
+    ctx.lineTo(8, 9);
+    ctx.lineTo(0, 4);
+    ctx.lineTo(-8, 9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  showMap(on: boolean): void {
+    this.setScreen(this.map, on);
+  }
+}

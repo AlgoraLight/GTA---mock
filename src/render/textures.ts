@@ -58,7 +58,7 @@ export function makeRoadTexture(): THREE.CanvasTexture {
   const m = size / 14;
   const [canvas, ctx] = makeCanvas(size);
   const rng = new Rng(101);
-  ctx.fillStyle = '#41454b';
+  ctx.fillStyle = '#767a81';
   ctx.fillRect(0, 0, size, size);
   blotches(ctx, rng, size, 26, 120, ['rgba(255,255,255,0.035)', 'rgba(0,0,0,0.06)']);
   speckle(ctx, rng, size, 5200, 0.07, true);
@@ -108,7 +108,7 @@ export function makeCrosswalkTexture(): THREE.CanvasTexture {
   const height = 448;
   const [canvas, ctx] = makeCanvas(width, height);
   const rng = new Rng(211);
-  ctx.fillStyle = '#41454b';
+  ctx.fillStyle = '#767a81';
   ctx.fillRect(0, 0, width, height);
   blotches(ctx, rng, height, 6, 90, ['rgba(255,255,255,0.035)', 'rgba(0,0,0,0.06)']);
   ctx.fillStyle = '#eeeeea';
@@ -128,7 +128,7 @@ export function makePlainAsphaltTexture(): THREE.CanvasTexture {
   const size = 256;
   const [canvas, ctx] = makeCanvas(size);
   const rng = new Rng(212);
-  ctx.fillStyle = '#41454b';
+  ctx.fillStyle = '#767a81';
   ctx.fillRect(0, 0, size, size);
   blotches(ctx, rng, size, 12, 80, ['rgba(255,255,255,0.035)', 'rgba(0,0,0,0.06)']);
   speckle(ctx, rng, size, 2200, 0.07, true);
@@ -166,7 +166,7 @@ export function makeAsphaltTexture(): THREE.CanvasTexture {
   const size = 256;
   const [canvas, ctx] = makeCanvas(size);
   const rng = new Rng(404);
-  ctx.fillStyle = '#474b51';
+  ctx.fillStyle = '#7c8086';
   ctx.fillRect(0, 0, size, size);
   blotches(ctx, rng, size, 14, 80, ['rgba(255,255,255,0.04)', 'rgba(0,0,0,0.07)']);
   speckle(ctx, rng, size, 2400, 0.08, true);

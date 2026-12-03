@@ -55,8 +55,8 @@ export class Renderer {
   private composer: EffectComposer | null = null;
   private settings: QualitySettings = QUALITY_PRESETS.medium;
   private resolutionScale = 1;
-  private slowFrames = 0;
-  private fastFrames = 0;
+  private avgFrame = 0.016;
+  private checkTimer = 0;
   private readonly lightTarget = new THREE.Object3D();
 
   constructor(canvas: HTMLCanvasElement) {
@@ -164,7 +164,7 @@ export class Renderer {
     this.lightTarget.updateMatrixWorld();
     // 主光放在关注点沿光线反方向 350 m 处
     const lift = Math.max(0.08, direction.y);
-    const horizontal = Math.sqrt(Math.max(0, 1 - lift * lift)) / Math.max(1e-4, Math.hypot(direction.x, direction.z)) ;
+    const horizontal = Math.sqrt(Math.max(0, 1 - lift * lift)) / Math.max(1e-4, Math.hypot(direction.x, direction.z));
     this.keyLight.position.set(sx + direction.x * horizontal * 350, y + lift * 350, sz + direction.z * horizontal * 350);
   }
 
@@ -173,36 +173,22 @@ export class Renderer {
    * 返回是否发生了重设尺寸。
    */
   tick(dt: number): boolean {
-    if (dt <= 0 || dt > 0.5) return false;
+    if (dt <= 0 || dt > 0.045) return false;
     this.stats.fps += (1 / dt - this.stats.fps) * 0.05;
     if (!this.settings.adaptive) return false;
-    if (dt > 0.021) {
-      this.slowFrames++;
-      this.fastFrames = 0;
-    } else if (dt < 0.0145) {
-      this.fastFrames++;
-      this.slowFrames = 0;
-    } else {
-      this.slowFrames = 0;
-      this.fastFrames = 0;
-    }
-    // 连续 90 帧（约 1.5 秒）偏慢才降档，偏快则升档，避免在阈值附近来回抖动
-    if (this.slowFrames > 90 && this.resolutionScale > 0.6) {
-      this.resolutionScale = Math.max(0.6, this.resolutionScale - 0.1);
-      this.slowFrames = 0;
-      this.resize();
-      return true;
-    }
-    if (this.fastFrames > 240) {
-      const base = Math.min(window.devicePixelRatio || 1, this.settings.maxPixelRatio);
-      if (this.resolutionScale < 1 && base * this.resolutionScale < base - 0.01) {
-        this.resolutionScale = Math.min(1, this.resolutionScale + 0.1);
-        this.fastFrames = 0;
-        this.resize();
-        return true;
-      }
-    }
-    return false;
+    this.avgFrame += (dt - this.avgFrame) * 0.05;
+    this.checkTimer += dt;
+    if (this.checkTimer < 2.5) return false;
+    this.checkTimer = 0;
+    const base = Math.min(window.devicePixelRatio || 1, this.settings.maxPixelRatio);
+    let scale = this.resolutionScale;
+    // 平均帧时间超过 22 ms 降一档，低于 14.5 ms 且没到上限就升一档；每 2.5 秒最多调一次，避免在阈值附近来回抖动
+    if (this.avgFrame > 0.022) scale = Math.max(0.6, scale - 0.1);
+    else if (this.avgFrame < 0.0145 && base * scale < base - 0.01) scale = Math.min(1, scale + 0.1);
+    if (scale === this.resolutionScale) return false;
+    this.resolutionScale = scale;
+    this.resize();
+    return true;
   }
 
   render(): void {

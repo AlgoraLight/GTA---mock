@@ -2,6 +2,7 @@ node_modules/
 dist/
 tools/screenshots/
 tools/out/
+.idea/
 *.log
 .DS_Store
 Thumbs.db
