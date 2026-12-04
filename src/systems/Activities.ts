@@ -24,6 +24,8 @@ export class Activities {
   shopOpen = false;
   onBought: (text: string) => void = () => {};
   onSaved: () => void = () => {};
+  /** 玩家点了「离开」：界面关闭后由游戏回到游玩状态 */
+  onClose: () => void = () => {};
 
   constructor(
     root: HTMLElement,
@@ -37,7 +39,10 @@ export class Activities {
     this.shopNode.innerHTML = '<div class="panel"><h2 class="nb-display">枪火军械店</h2><div class="menu" id="shop-list"></div><div class="menu" style="margin-top:14px"><button class="nb-btn" id="shop-close">离开（Esc）</button></div></div>';
     root.appendChild(this.shopNode);
     this.shopList = this.shopNode.querySelector('#shop-list')!;
-    this.shopNode.querySelector('#shop-close')!.addEventListener('click', () => this.closeShop());
+    this.shopNode.querySelector('#shop-close')!.addEventListener('click', () => {
+      this.closeShop();
+      this.onClose();
+    });
   }
 
   private place(id: string): { x: number; z: number } | null {
@@ -51,8 +56,9 @@ export class Activities {
     return place ? Math.hypot(place.x - p.x, place.z - p.z) : Infinity;
   }
 
-  /** 走进武器店的标记 */
+  /** 步行走进武器店的标记 */
   private nearGunshop(): boolean {
+    if (this.players.vehicle) return false;
     return this.distanceTo('gunshop-midtown') < 2.8 || this.distanceTo('gunshop-ocean') < 2.8;
   }
 
@@ -72,8 +78,13 @@ export class Activities {
   prompt(): string {
     if (this.nearGunshop()) return '按 E 进店购买武器与护甲';
     if (this.nearSpray()) return `按 E 喷漆修车并消除通缉（$${SPRAY_COST}）`;
-    if (this.distanceTo('safehouse') < 1.9) return '按 E 进入安全屋：存档、回血、时间前进 6 小时';
+    if (this.nearSafehouse()) return '按 E 进入安全屋：存档、回血、时间前进 6 小时';
     return '';
+  }
+
+  /** 步行走到安全屋门口 */
+  private nearSafehouse(): boolean {
+    return !this.players.vehicle && this.distanceTo('safehouse') < 1.9;
   }
 
   /** 按 E：执行当前的互动。返回 true 表示打开了商店界面 */
@@ -97,10 +108,9 @@ export class Activities {
       }
       return false;
     }
-    if (this.distanceTo('safehouse') < 1.9) {
+    if (this.nearSafehouse()) {
       const a = this.players.actor;
       a.health = a.maxHealth;
-      this.world.time += 60;
       this.onSaved();
       return false;
     }
@@ -134,7 +144,8 @@ export class Activities {
               },
             }
           : {
-              label: `${spec.label}（含 ${spec.mag} 发）　$${spec.price}`,
+              // 一匣上膛，另送两匣备用
+              label: `${spec.label}（含 ${spec.mag * 3} 发）　$${spec.price}`,
               price: spec.price,
               buy: () => {
                 if (!pay(spec.price)) return false;

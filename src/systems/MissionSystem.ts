@@ -3,7 +3,7 @@ import { Actor } from '@/entities/Actor';
 import type { Vehicle } from '@/entities/Vehicle';
 import type { PlayerSystem } from '@/systems/PlayerSystem';
 import type { PoliceSystem } from '@/systems/PoliceSystem';
-import { randomLook } from '@/systems/TrafficSystem';
+import { chooseNext, randomLook } from '@/systems/TrafficSystem';
 import { DIR_YAW, RIGHT_X, RIGHT_Z } from '@/world/RoadNetwork';
 import type { World } from '@/World';
 
@@ -148,13 +148,13 @@ export class MissionContext {
   }
 
   /** 在 (x, z) 周围生成一伙持枪的帮派成员 */
-  spawnGang(x: number, z: number, count: number, health = 150): Actor[] {
+  spawnGang(x: number, z: number, count: number, health = 110): Actor[] {
     const world = this.world;
     const spawned: Actor[] = [];
-    for (let k = 0; k < count; k++) {
-      const angle = (k / count) * Math.PI * 2;
-      const px = x + Math.cos(angle) * (3 + Math.random() * 5);
-      const pz = z + Math.sin(angle) * (3 + Math.random() * 5);
+    for (let attempt = 0; attempt < count * 10 && spawned.length < count; attempt++) {
+      const angle = Math.random() * Math.PI * 2;
+      const px = x + Math.cos(angle) * (5 + Math.random() * 8);
+      const pz = z + Math.sin(angle) * (5 + Math.random() * 8);
       const y = world.groundAt(px, pz);
       if (world.isBlocked(px, y, pz)) continue;
       const actor = world.addActor(new Actor('gang', randomLook('gang'), { health }));
@@ -183,10 +183,12 @@ export class MissionContext {
     const target = net.nodes[next];
     const d = Math.abs(target.x - from.node.x) > 0 ? (target.x > from.node.x ? 0 : 1) : target.z > from.node.z ? 2 : 3;
     const vehicle = world.spawnVehicle(type, from.node.x + RIGHT_X[d] * 5.25, from.node.z + RIGHT_Z[d] * 5.25, DIR_YAW[d], color);
-    vehicle.controller = 'traffic';
+    vehicle.controller = 'mission';
+    vehicle.fleeing = true;
     vehicle.lane = 5.25;
     vehicle.routeA = from.node.id;
     vehicle.routeB = next;
+    vehicle.routeC = chooseNext(net, next, from.node.id);
     vehicle.handbrake = false;
     vehicle.speed = 10;
     return vehicle;
@@ -202,14 +204,15 @@ export class MissionSystem {
   /** 过场对白：设置后由游戏逐句显示，结束时把 dialogDone 置为 true */
   dialog: readonly DialogLine[] | null = null;
   dialogDone = false;
-  /** 任务通过后要显示的收尾对白 */
-  pendingOutro: readonly DialogLine[] | null = null;
   timer: number | null = null;
   objective = '';
+  onStarted: ((mission: MissionDef) => void) | null = null;
   onPassed: ((mission: MissionDef) => void) | null = null;
   onFailed: ((reason: string) => void) | null = null;
   onNotify: ((text: string) => void) | null = null;
   private readonly context: MissionContext;
+  /** 任务中止后为 true：要先离开任务标记，站在标记上不会被立刻拉进同一个任务 */
+  private mustLeave = false;
 
   constructor(
     private readonly world: World,
@@ -218,6 +221,17 @@ export class MissionSystem {
     private readonly missions: readonly MissionDef[],
   ) {
     this.context = new MissionContext(this, world);
+  }
+
+  /** 重开一局、读档或回到标题时调用：丢掉进行中的任务 */
+  reset(): void {
+    this.active = null;
+    this.dialog = null;
+    this.timer = null;
+    this.markers = [];
+    this.blips = [];
+    this.objective = '';
+    this.mustLeave = false;
   }
 
   /** 任务链上下一个还没做的任务 */
@@ -233,6 +247,7 @@ export class MissionSystem {
   start(mission: MissionDef): void {
     this.active = { mission, iterator: mission.run(this.context), wait: null };
     this.timer = null;
+    this.onStarted?.(mission);
     const first = this.active.iterator.next();
     if (first.done) {
       this.pass();
@@ -257,6 +272,7 @@ export class MissionSystem {
     this.markers = [];
     this.blips = [];
     this.objective = '';
+    this.mustLeave = true;
     this.onFailed?.(reason);
   }
 
@@ -268,7 +284,6 @@ export class MissionSystem {
     this.blips = [];
     this.objective = '';
     this.completed.add(mission.id);
-    this.pendingOutro = mission.outro;
     this.onPassed?.(mission);
   }
 
@@ -298,11 +313,18 @@ export class MissionSystem {
       }
       this.markers = [{ x: next.x, z: next.z, radius: 2.2, color: '#7fb2ff' }];
       this.blips = [{ x: next.x, z: next.z, color: '#7fb2ff' }];
+      // 刚失败过、人还没离开标记：提示要走开再回来，否则失败提示还没消失就又被拉进开场对白
+      if (this.mustLeave && Math.hypot(player.pos.x - next.x, player.pos.z - next.z) < 4) {
+        this.objective = `离开标记再回来可以重试：${next.title}`;
+        return;
+      }
+      this.mustLeave = false;
       this.objective = `到蓝色标记处开始任务：${next.title}`;
       if (Math.hypot(player.pos.x - next.x, player.pos.z - next.z) < 2.2 && !player.vehicle) this.start(next);
       return;
     }
-    if (this.dialog) return;
+    // 过场对白期间不推进任务；但「对白播完」本身就是当前等待的条件，所以要放行去检查它
+    if (this.dialog && !this.active.wait?.done()) return;
     const wait = this.active.wait;
     if (!wait) return;
     if (this.timer !== null) {
@@ -396,7 +418,7 @@ export function createMissions(world: World): MissionDef[] {
       reward: 700,
       run: function* (ctx: MissionContext) {
         yield* ctx.dialog(this.intro);
-        ctx.give('pistol', 36);
+        ctx.give('pistol', 60);
         yield* ctx.goto(hangout.x, hangout.z, 12, '去科斯塔的毒蛇帮地盘');
         const crew = ctx.spawnGang(hangout.x, hangout.z + 4, 4);
         yield* ctx.killAll(crew, '干掉 4 名毒蛇帮成员');
@@ -441,8 +463,9 @@ export function createMissions(world: World): MissionDef[] {
       reward: 10000,
       run: function* (ctx: MissionContext) {
         yield* ctx.dialog(this.intro);
+        ctx.give('smg', 150);
         yield* ctx.goto(clubCuervo.x, clubCuervo.z + 6, 14, '去霓虹大道的乌鸦俱乐部');
-        const crew = ctx.spawnGang(clubCuervo.x, clubCuervo.z + 8, 7, 180);
+        const crew = ctx.spawnGang(clubCuervo.x, clubCuervo.z + 8, 7, 120);
         yield* ctx.killAll(crew, '消灭乌鸦和他的保镖');
         ctx.setWanted(4);
         yield* ctx.loseWanted('甩掉 4 星通缉');

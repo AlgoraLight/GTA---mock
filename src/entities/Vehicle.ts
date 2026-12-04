@@ -73,8 +73,14 @@ export class Vehicle {
   stuckTime = 0;
   reverseTime = 0;
   panicTime = 0;
+  /** 逃跑车（任务用）：像车流一样沿路网行驶，但不等红灯、离得再远也不回收 */
+  fleeing = false;
   hornTimer = 0;
   deployCooldown = 0;
+  /** 低速停滞的累计时间（秒） */
+  haltTime = 0;
+  /** 倒车脱困期间的转向：倒车时反打方向，车头才会甩向目标 */
+  reverseSteer = 0;
   path: number[] | null = null;
   pathIndex = 0;
 

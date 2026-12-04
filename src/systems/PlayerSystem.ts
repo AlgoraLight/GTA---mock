@@ -127,7 +127,10 @@ export function fireHitscan(world: World, shooter: Actor, ox: number, oy: number
   world.emitFx('shot', mx, my, mz, 1, 0, 0, 0, WEAPON_IDS.indexOf(spec.id));
 }
 
-/** 朝 target 开一枪，命中概率由 accuracy（0–1）决定：偏差的大小保证脱靶时打不中 */
+/**
+ * 朝 target 开一枪，命中概率由 accuracy（0–1）决定：偏差的大小保证脱靶时打不中。
+ * 目标在移动时更难打中（跑动约减三成，车速越快越明显）；AI 的枪伤取武器伤害的六成，被围攻时不至于两轮齐射就没命。
+ */
 export function aiShoot(world: World, shooter: Actor, target: Actor, spec: WeaponSpec, accuracy: number): void {
   const muzzle = shooter.muzzle(MUZZLE);
   const ox = shooter.pos.x;
@@ -139,8 +142,10 @@ export function aiShoot(world: World, shooter: Actor, target: Actor, spec: Weapo
   const dx = tx - ox;
   const dz = tz - oz;
   const dist = Math.hypot(dx, ty, dz);
+  const move = Math.hypot(target.vel.x, target.vel.z) + (target.vehicle ? Math.abs(target.vehicle.speed) : 0);
+  const effective = accuracy * (1 - Math.min(0.45, Math.max(0, move / 20)));
   // 横向偏差取 ±0.45 m：accuracy 为 1 时正中，为 0 时必然偏出
-  const miss = (Math.random() > accuracy ? 0.55 + Math.random() * 0.5 : Math.random() * 0.3) * (Math.random() < 0.5 ? -1 : 1);
+  const miss = (Math.random() > effective ? 0.55 + Math.random() * 0.5 : Math.random() * 0.3) * (Math.random() < 0.5 ? -1 : 1);
   const len = Math.hypot(dx, dz) || 1;
   const px = -dz / len;
   const pz = dx / len;
@@ -151,7 +156,7 @@ export function aiShoot(world: World, shooter: Actor, target: Actor, spec: Weapo
   const dirZ = dz / dist + (pz * sideStep) / dist;
   const length = Math.hypot(dirX, dirY, dirZ);
   shooter.recoil = 1;
-  fireHitscan(world, shooter, ox, oy, oz, dirX / length, dirY / length, dirZ / length, { ...spec, pellets: 1, spread: 0 }, { actor: shooter, player: false }, muzzle.x, muzzle.y, muzzle.z);
+  fireHitscan(world, shooter, ox, oy, oz, dirX / length, dirY / length, dirZ / length, { ...spec, pellets: 1, spread: 0, damage: spec.damage * 0.6 }, { actor: shooter, player: false }, muzzle.x, muzzle.y, muzzle.z);
 }
 
 export class PlayerSystem {
@@ -177,7 +182,7 @@ export class PlayerSystem {
   firedThisFrame = false;
   onNotify: (text: string, kind?: string) => void = () => {};
 
-  /** 在安全屋外开始新游戏 */
+  /** 在指定位置开始一局。不碰金钱、武器与弹药：新开局由 Game 清空，读档则要保留读回的值 */
   reset(world: World, x: number, z: number, yaw: number): void {
     const a = this.actor;
     a.pos.set(x, world.groundAt(x, z), z);
@@ -190,7 +195,6 @@ export class PlayerSystem {
     a.lie = 0;
     this.vehicle = null;
     this.reloading = 0;
-    this.weapon = 'fist';
     this.camera.yaw = yaw;
     this.camera.pitch = -0.14;
     world.player = a;
@@ -307,7 +311,8 @@ export class PlayerSystem {
     a.lie = 0;
   }
 
-  private exitVehicle(world: World): void {
+  /** 下车并把车停住。不要求正在游玩：回到标题画面与重生时也要用它清掉对车辆的引用 */
+  exitVehicle(world: World): void {
     const vehicle = this.vehicle;
     if (!vehicle) return;
     world.leaveVehicle(this.actor);

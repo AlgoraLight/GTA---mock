@@ -7,3 +7,6 @@ tools/out/
 .DS_Store
 Thumbs.db
 .vite/
+
+# 冒烟测试的截图输出
+smoke-out/

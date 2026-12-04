@@ -1,6 +1,6 @@
 import { angleDiff, clamp, dampAngle, yawFromDir } from '@/core/math';
 import { OUTFITS, TRAFFIC_MIX, VEHICLES, WEAPONS, type Look, type VehicleType } from '@/data/gameplay';
-import { Actor } from '@/entities/Actor';
+import { Actor, steerPastObstacle } from '@/entities/Actor';
 import { Vehicle } from '@/entities/Vehicle';
 import { aiShoot } from '@/systems/PlayerSystem';
 import { COLS, ORIGIN_X, ORIGIN_Z, PITCH, ROWS } from '@/world/constants';
@@ -19,6 +19,10 @@ const TRAFFIC_TARGET = 26;
 const PED_TARGET = 34;
 const TRAFFIC_DESPAWN = 235;
 const PED_DESPAWN = 145;
+/** 路边停放的车：在这个半径内生成，超出回收；总数有上限，要与渲染层的实例容量相称 */
+const PARK_RADIUS = 200;
+const PARK_DESPAWN = 260;
+const PARK_TARGET = 80;
 
 export interface LaneResult {
   steer: number;
@@ -154,6 +158,7 @@ function lightConstraint(net: RoadNetwork, world: World, v: Vehicle): number {
 const progress = { s: 0, leg: 0, d1: 0 };
 const result: LaneResult = { steer: 0, throttle: 0, brake: 0, progress: 0 };
 const roadPoint = { x: 0, z: 0, yaw: 0, axis: 'ns' as 'ns' | 'ew', dist: 0 };
+const steering = { x: 0, z: 0 };
 
 /** 前方有没有车或人挡路：返回留出安全距离后允许的速度，前方畅通时为 Infinity */
 function senseAhead(world: World, v: Vehicle): number {
@@ -209,8 +214,43 @@ export class TrafficSystem {
   private parkTimer = 0.2;
   /** 已经生成的停放车：键是停放位在 city.parkingSpots 里的序号 */
   private readonly parked = new Map<number, Vehicle>();
+  /** 开局预填期间为 true：此时不看玩家朝哪，周围直接填满 */
+  private filling = false;
 
   constructor(private readonly world: World) {}
+
+  /** 世界重置后调用：忘掉登记过的停放车，让补充计时从头开始 */
+  reset(): void {
+    this.parked.clear();
+    this.spawnTimer = 0.5;
+    this.parkTimer = 0.2;
+  }
+
+  /** 开局时把玩家周围一次填满，免得头几秒街上空荡荡 */
+  populate(focusX: number, focusZ: number, viewYaw: number, density: number): void {
+    this.filling = true;
+    for (let i = 0; i < 14; i++) this.maintain(0.5, focusX, focusZ, viewYaw, density);
+    this.filling = false;
+  }
+
+  /**
+   * 玩家瞬间换了个地方（在医院或警察局外重生）时调用：
+   * 回收离新位置太远的车辆与行人，再把周围填满，否则街道要过好几秒才重新热闹起来。
+   */
+  refocus(focusX: number, focusZ: number, viewYaw: number, density: number): void {
+    const world = this.world;
+    for (const vehicle of world.vehicles) {
+      if (vehicle.controller === 'player' || vehicle.controller === 'mission') continue;
+      if ((vehicle.pos.x - focusX) ** 2 + (vehicle.pos.z - focusZ) ** 2 > PARK_DESPAWN * PARK_DESPAWN) this.retire(vehicle);
+    }
+    for (const actor of world.actors) {
+      if (actor.role !== 'ped' || actor.vehicle) continue;
+      if ((actor.pos.x - focusX) ** 2 + (actor.pos.z - focusZ) ** 2 > PED_DESPAWN * PED_DESPAWN) actor.remove = true;
+    }
+    // 立刻清掉打了回收标记的，下面的补足才数得准
+    world.sweep();
+    this.populate(focusX, focusZ, viewYaw, density);
+  }
 
   /** (x, z) 附近 range 米内是否停着车 */
   private vehicleNear(x: number, z: number, range: number): boolean {
@@ -248,7 +288,9 @@ export class TrafficSystem {
       const dist = 95 + Math.random() * 75;
       const x = focusX + Math.cos(angle) * dist;
       const z = focusZ + Math.sin(angle) * dist;
-      if (!net.snapToRoad(x, z, roadPoint) || roadPoint.dist > 2.5 || inView(x, z, focusX, focusZ, viewYaw)) continue;
+      // dist 是随机点到最近道路中心线的距离；放宽到 14 米，反正最后用的是吸附到路上的点
+      if (!net.snapToRoad(x, z, roadPoint) || roadPoint.dist > 14) continue;
+      if (!this.filling && inView(x, z, focusX, focusZ, viewYaw)) continue;
       // 行驶方向：六成概率朝玩家驶来，其余反向
       let d: number;
       let columnA: number;
@@ -288,7 +330,7 @@ export class TrafficSystem {
       vehicle.handbrake = false;
       vehicle.speed = 9;
       vehicle.vel.set(-Math.sin(vehicle.yaw) * 9, 0, -Math.cos(vehicle.yaw) * 9);
-      world.enterVehicle(world.addActor(new Actor('ped', randomLook('ped'), { scale: 0.9 + Math.random() * 0.16 })), vehicle, 0);
+      world.enterVehicle(world.spawnActor(new Actor('ped', randomLook('ped'), { scale: 0.9 + Math.random() * 0.16 }), px, pz), vehicle, 0);
       return true;
     }
     return false;
@@ -301,7 +343,7 @@ export class TrafficSystem {
       const dist = 55 + Math.random() * 50;
       const x = focusX + Math.cos(angle) * dist;
       const z = focusZ + Math.sin(angle) * dist;
-      if (inView(x, z, focusX, focusZ, viewYaw)) continue;
+      if (!this.filling && inView(x, z, focusX, focusZ, viewYaw)) continue;
       const node = graph.nearest(x, z, 22);
       if (!node || world.isBlocked(node.x, world.groundAt(node.x, node.z), node.z)) continue;
       const actor = world.spawnActor(new Actor('ped', randomLook('ped'), { scale: 0.9 + Math.random() * 0.16 }), node.x, node.z);
@@ -343,8 +385,10 @@ export class TrafficSystem {
           continue;
         }
         const d2 = (spot.x - focusX) ** 2 + (spot.z - focusZ) ** 2;
-        // 离玩家太近的位置不凭空出现一辆车
-        if (d2 > 230 * 230 || d2 < 22 * 22 || this.vehicleNear(spot.x, spot.z, 4)) continue;
+        // 离玩家太近的位置不凭空出现一辆车；玩家正看着的方向、110 米内的空位也先留着，等移开视线再补
+        if (d2 > PARK_RADIUS * PARK_RADIUS || d2 < 22 * 22 || this.vehicleNear(spot.x, spot.z, 4)) continue;
+        if (!this.filling && d2 < 110 * 110 && inView(spot.x, spot.z, focusX, focusZ, viewYaw)) continue;
+        if (this.parked.size >= PARK_TARGET) break;
         const wanted = spot.vehicle as VehicleType | null;
         const car = world.spawnVehicle(wanted && VEHICLES[wanted] ? wanted : this.randomType(), spot.x, spot.z, spot.yaw);
         car.controller = 'none';
@@ -366,7 +410,7 @@ export class TrafficSystem {
       } else if (vehicle.controller === 'traffic') {
         if (d2 > TRAFFIC_DESPAWN * TRAFFIC_DESPAWN) this.retire(vehicle);
         else cars++;
-      } else if (!vehicle.driver && d2 > 300 * 300) {
+      } else if (!vehicle.driver && d2 > PARK_DESPAWN * PARK_DESPAWN) {
         this.retire(vehicle);
       }
     }
@@ -380,6 +424,8 @@ export class TrafficSystem {
         gangCounts.set(actor.gang, (gangCounts.get(actor.gang) ?? 0) + 1);
         if (d2 > 190 * 190) actor.remove = true;
       } else if (actor.role === 'ped') {
+        // 开车的行人随车回收，也不占步行的名额；刚坐进车的司机位置还没同步到座位上，更不能按离玩家的距离去算
+        if (actor.vehicle) continue;
         if (d2 > PED_DESPAWN * PED_DESPAWN) actor.remove = true;
         else peds++;
       }
@@ -405,12 +451,12 @@ export class TrafficSystem {
     const player = world.player;
 
     for (const vehicle of world.vehicles) {
-      if (vehicle.controller !== 'traffic' || vehicle.wrecked) continue;
+      if (vehicle.wrecked || (vehicle.controller !== 'traffic' && !vehicle.fleeing)) continue;
       if (vehicle.panicTime > 0) vehicle.panicTime -= dt;
       // 被玩家袭击过的车会不顾红灯加速逃离
       let allowed = vehicle.spec.cruise * (vehicle.panicTime > 0 ? 1.8 : 1);
       allowed = Math.min(allowed, senseAhead(world, vehicle));
-      if (vehicle.panicTime <= 0) allowed = Math.min(allowed, lightConstraint(net, world, vehicle));
+      if (vehicle.panicTime <= 0 && !vehicle.fleeing) allowed = Math.min(allowed, lightConstraint(net, world, vehicle));
       followLane(net, vehicle, vehicle.routeA, vehicle.routeB, vehicle.routeC, vehicle.lane, allowed, result);
       vehicle.steerInput = result.steer;
       vehicle.throttle = result.throttle;
@@ -506,20 +552,29 @@ export class TrafficSystem {
       return;
     }
     const speed = 1.25 + (actor.id % 5) * 0.1;
-    actor.vel.x = (dx / dist) * speed;
-    actor.vel.z = (dz / dist) * speed;
-    actor.yaw = dampAngle(actor.yaw, yawFromDir(dx, dz), 9, dt);
+    steerPastObstacle(actor, dx / dist, dz / dist, dt, steering);
+    actor.vel.x = steering.x * speed;
+    actor.vel.z = steering.z * speed;
+    actor.yaw = dampAngle(actor.yaw, yawFromDir(steering.x, steering.z), 9, dt);
     actor.setState('walk');
   }
 
-  /** 帮派成员：没被招惹时在地盘上站着；招惹之后拔枪追击玩家 */
+  /** 帮派成员：没被招惹时在地盘上站着；招惹之后，离得近的拔枪追击玩家，追出一段距离就放弃 */
   private updateGang(actor: Actor, player: Actor | null, dt: number): void {
     if (actor.state === 'down') {
       actor.vel.x = 0;
       actor.vel.z = 0;
       return;
     }
-    if (!player || !player.alive || !this.world.gangProvoked) {
+    const tx = player ? (player.vehicle ? player.vehicle.pos.x : player.pos.x) : 0;
+    const ty = player ? (player.vehicle ? player.vehicle.pos.y : player.pos.y) : 0;
+    const tz = player ? (player.vehicle ? player.vehicle.pos.z : player.pos.z) : 0;
+    const dx = tx - actor.pos.x;
+    const dz = tz - actor.pos.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    // 已经拔枪的追出 110 米才罢手；还没拔枪的只管 48 米内的事，不会隔着几个街区跑来围攻
+    const engaged = actor.weapon === 'pistol' ? dist < 110 : dist < 48;
+    if (!player || !player.alive || !this.world.gangProvoked || !engaged) {
       actor.aiming = false;
       actor.weapon = 'fist';
       actor.vel.x = 0;
@@ -527,21 +582,18 @@ export class TrafficSystem {
       actor.setState('idle');
       return;
     }
-    const tx = player.vehicle ? player.vehicle.pos.x : player.pos.x;
-    const ty = player.vehicle ? player.vehicle.pos.y : player.pos.y;
-    const tz = player.vehicle ? player.vehicle.pos.z : player.pos.z;
-    const dx = tx - actor.pos.x;
-    const dz = tz - actor.pos.z;
-    const dist = Math.hypot(dx, dz) || 1;
     const aim = yawFromDir(dx, dz);
     actor.yaw = dampAngle(actor.yaw, aim, 12, dt);
+    // 刚发现玩家：先愣一下再开枪
+    if (!actor.aiming) actor.fireCooldown = Math.max(actor.fireCooldown, 0.7 + Math.random() * 0.9);
     actor.weapon = 'pistol';
     actor.aiming = true;
     actor.aimYaw = aim;
     actor.setState('chase');
     if (dist > 11) {
-      actor.vel.x = (dx / dist) * 5.4;
-      actor.vel.z = (dz / dist) * 5.4;
+      steerPastObstacle(actor, dx / dist, dz / dist, dt, steering);
+      actor.vel.x = steering.x * 5.4;
+      actor.vel.z = steering.z * 5.4;
     } else if (dist < 5) {
       actor.vel.x = (-dx / dist) * 3;
       actor.vel.z = (-dz / dist) * 3;
@@ -550,8 +602,8 @@ export class TrafficSystem {
       actor.vel.z = 0;
     }
     if (dist < 32 && actor.fireCooldown <= 0 && this.world.lineOfSight(actor.pos.x, actor.pos.y + 1.5, actor.pos.z, tx, ty + 1.2, tz)) {
-      actor.fireCooldown = 1.2 + Math.random();
-      aiShoot(this.world, actor, player, WEAPONS.pistol, clamp(0.7 - dist * 0.016, 0.15, 0.7));
+      actor.fireCooldown = 1.6 + Math.random() * 1.2;
+      aiShoot(this.world, actor, player, WEAPONS.pistol, clamp(0.3 - dist * 0.008, 0.06, 0.3));
     }
   }
 }

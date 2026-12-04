@@ -96,7 +96,13 @@ export class Build {
     this.shapes.push({ kind: SHAPE.wedge, mat: MAT.matte, x, y, z, sx, sy, sz, yaw, tilt: 0, color });
   }
 
-  prop(type: PropType, x: number, y: number, z: number, yaw = 0, scale = 1, color = 0): void {    this.props.push({ type, x, y, z, yaw, scale, color });
+  prop(type: PropType, x: number, y: number, z: number, yaw = 0, scale = 1, color = 0): void {
+    this.props.push({ type, x, y, z, yaw, scale, color });
+    // 树干是实心的：人、车、子弹都穿不过去
+    if (type === 'tree' || type === 'palm') {
+      const r = (type === 'tree' ? 0.32 : 0.22) * scale;
+      this.solid(x - r, z - r, x + r, z + r, y, y + 4, COLLISION_TAG.prop);
+    }
   }
 
   sign(x: number, y: number, z: number, yaw: number, width: number, height: number, text: number, color: number, vertical = false): void {

@@ -8,35 +8,44 @@ import type { NightUniforms } from './materials';
 
 /**
  * 载具的程序化建模与实例化渲染。
- * 每种车型四个 InstancedMesh（车身、深色构件、玻璃、车灯），全部车轮合为一个，夜里车灯在路面上铺一圈加贴的光斑。
- * 模型的正面朝自身局部 −Z，底面在 y = 0；车身的顶点色是白色，实际车漆来自每个实例的颜色。
+ * 每种车型两个 InstancedMesh：不透明的部分（车漆车身、深色构件、车灯）合在一个网格里，半透明的玻璃单独一个；
+ * 全部车轮合为一个，夜里车灯在路面上铺一圈加贴的光斑。
+ * 模型的正面朝自身局部 −Z，底面在 y = 0。顶点属性 aPaint 标出车漆顶点：它们取「顶点色 × 每个实例的车漆颜色」，
+ * 其余顶点只取顶点色。
  * 车灯的亮灭由每个实例的 aLights（车灯、刹车、警灯）与每个顶点的 aLamp（灯的种类）在着色器里决定。
  */
 
-const CAPACITY: Record<VehicleType, number> = { compact: 16, sedan: 20, sports: 10, taxi: 10, police: 10, van: 12, pickup: 10, bus: 4, swat: 4 };
-const MAX_VEHICLES = 110;
+/**
+ * 每种车型的实例数上限。要容得下「停放车上限 + 车流 + 警车」最坏情况下全是同一车型，
+ * 超出的车不会被绘制。
+ */
+const CAPACITY: Record<VehicleType, number> = { compact: 96, sedan: 96, sports: 72, taxi: 72, police: 20, van: 72, pickup: 72, bus: 16, swat: 8 };
+const MAX_VEHICLES = 160;
 const WHITE = 0xffffff;
 const TRIM = 0x24262a;
 const GRILLE = 0x15171a;
 
 interface Model {
-  body: THREE.BufferGeometry;
-  trim: THREE.BufferGeometry;
+  /** 车漆车身、深色构件与车灯 */
+  solid: THREE.BufferGeometry;
   glass: THREE.BufferGeometry;
-  lights: THREE.BufferGeometry;
 }
 
 function box(batch: GeoBatch, x: number, y: number, z: number, w: number, h: number, d: number, color: number): void {
   batch.add(PRIM.box, x, y, z, w, h, d, color);
 }
 
+/** 给几何体的每个顶点补上一个取值相同的 float 属性 */
+function mark(geometry: THREE.BufferGeometry, name: string, value: number): THREE.BufferGeometry {
+  geometry.setAttribute(name, new THREE.BufferAttribute(new Float32Array(geometry.getAttribute('position').count).fill(value), 1));
+  return geometry;
+}
+
 /** 车灯格子：顶点属性 aLamp 记录种类（1 前灯、2 尾灯、3 红色警灯、4 蓝色警灯、5 常亮灯） */
 function lamp(x: number, y: number, z: number, w: number, h: number, d: number, color: number, kind: number): THREE.BufferGeometry {
   const batch = new GeoBatch();
   box(batch, x, y, z, w, h, d, color);
-  const geometry = batch.build()!;
-  geometry.setAttribute('aLamp', new THREE.BufferAttribute(new Float32Array(geometry.getAttribute('position').count).fill(kind), 1));
-  return geometry;
+  return mark(batch.build()!, 'aLamp', kind);
 }
 
 function buildModel(spec: VehicleSpec): Model {
@@ -149,30 +158,41 @@ function buildModel(spec: VehicleSpec): Model {
       }
       break;
   }
-  return {
-    body: body.build()!,
-    trim: trim.build()!,
-    glass: glass.build()!,
-    lights: lamps.length > 0 ? mergeGeometries(lamps, false)! : new THREE.BufferGeometry(),
-  };
+  const painted = mark(mark(body.build()!, 'aPaint', 1), 'aLamp', 0);
+  const fittings = mark(mark(trim.build()!, 'aPaint', 0), 'aLamp', 0);
+  const bulbs = mark(mergeGeometries(lamps, false)!, 'aPaint', 0);
+  return { solid: mergeGeometries([painted, fittings, bulbs], false)!, glass: glass.build()! };
 }
 
-const LIGHTS_VERTEX = /* glsl */ `
+const VEHICLE_VERTEX = /* glsl */ `
 #include <common>
 attribute vec3 aLights;
 attribute float aLamp;
+attribute float aPaint;
+varying vec3 vBase;
 varying vec3 vLights;
 varying float vLamp;
+varying float vPaint;
 `;
 
-const LIGHTS_FRAGMENT = /* glsl */ `
+const VEHICLE_FRAGMENT = /* glsl */ `
 uniform float uNight;
 uniform float uTime;
+varying vec3 vBase;
 varying vec3 vLights;
 varying float vLamp;
+varying float vPaint;
 `;
 
-const LIGHTS_EMISSIVE = /* glsl */ `
+/** 取色：车漆顶点用「顶点色 × 车漆颜色」（three.js 的 vColor 已经乘好），其余顶点只取顶点色；车灯的底色压得很暗，亮不亮全靠自发光 */
+const VEHICLE_COLOR = /* glsl */ `
+{
+  diffuseColor.rgb = mix( vBase, vColor.rgb, vPaint );
+  diffuseColor.rgb *= mix( 1.0, 0.14, step( 0.5, vLamp ) );
+}
+`;
+
+const VEHICLE_EMISSIVE = /* glsl */ `
 {
   float on = 0.0;
   float flash = step( 0.5, fract( uTime * 7.0 ) );
@@ -182,15 +202,13 @@ const LIGHTS_EMISSIVE = /* glsl */ `
   else if ( vLamp < 3.5 ) on = vLights.z * flash * 2.6;
   else if ( vLamp < 4.5 ) on = vLights.z * ( 1.0 - flash ) * 2.6;
   else on = 0.35 + uNight * 1.6;
-  totalEmissiveRadiance += vColor * on;
+  totalEmissiveRadiance += vBase * on;
 }
 `;
 
 interface VehicleSet {
-  body: THREE.InstancedMesh;
-  trim: THREE.InstancedMesh;
+  solid: THREE.InstancedMesh;
   glass: THREE.InstancedMesh;
-  lights: THREE.InstancedMesh;
   aLights: THREE.InstancedBufferAttribute;
   count: number;
 }
@@ -211,29 +229,29 @@ export class VehicleView {
 
   constructor(specs: readonly VehicleSpec[], night: NightUniforms, glowTexture: THREE.Texture) {
     this.group.name = 'vehicles';
-    const bodyMaterial = new THREE.MeshPhongMaterial({ color: 0xffffff, vertexColors: true, shininess: 70, specular: new THREE.Color(0x3a3a3a) });
-    const trimMaterial = new THREE.MeshPhongMaterial({ vertexColors: true, shininess: 18, specular: new THREE.Color(0x111111) });
+    // 构件原本的高光比车漆弱；合并后共用一组高光参数，深色底子上差别看不出来
+    const solidMaterial = new THREE.MeshPhongMaterial({ color: 0xffffff, vertexColors: true, shininess: 70, specular: new THREE.Color(0x3a3a3a) });
     const glassMaterial = new THREE.MeshPhongMaterial({ vertexColors: true, transparent: true, opacity: 0.55, shininess: 120, specular: new THREE.Color(0x666666), depthWrite: false });
-    const lightsMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
-    lightsMaterial.onBeforeCompile = (shader) => {
+    solidMaterial.onBeforeCompile = (shader) => {
       shader.uniforms.uNight = night.uNight;
       shader.uniforms.uTime = night.uTime;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', LIGHTS_VERTEX)
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvLights = aLights;\nvLamp = aLamp;');
+        .replace('#include <common>', VEHICLE_VERTEX)
+        .replace('#include <color_vertex>', '#include <color_vertex>\nvBase = color.rgb;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvLights = aLights;\nvLamp = aLamp;\nvPaint = aPaint;');
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', `#include <common>\n${LIGHTS_FRAGMENT}`)
-        .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= 0.14;')
-        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${LIGHTS_EMISSIVE}`);
+        .replace('#include <common>', `#include <common>\n${VEHICLE_FRAGMENT}`)
+        .replace('#include <color_fragment>', `#include <color_fragment>\n${VEHICLE_COLOR}`)
+        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${VEHICLE_EMISSIVE}`);
     };
-    lightsMaterial.customProgramCacheKey = () => 'neonbay-carlights';
+    solidMaterial.customProgramCacheKey = () => 'neonbay-vehicle';
 
     for (const spec of specs) {
       const model = buildModel(spec);
       const capacity = CAPACITY[spec.id];
       const make = (geometry: THREE.BufferGeometry, material: THREE.Material, paint: boolean, shadows: boolean): THREE.InstancedMesh => {
         const mesh = new THREE.InstancedMesh(geometry, material, capacity);
-        mesh.name = `vehicles-${spec.id}-${paint ? 'body' : shadows ? 'trim' : material === glassMaterial ? 'glass' : 'lights'}`;
+        mesh.name = `vehicles-${spec.id}-${paint ? 'body' : 'glass'}`;
         mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
         mesh.castShadow = shadows;
         mesh.receiveShadow = shadows;
@@ -244,12 +262,10 @@ export class VehicleView {
         return mesh;
       };
       const aLights = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
-      model.lights.setAttribute('aLights', aLights);
+      model.solid.setAttribute('aLights', aLights);
       this.sets.set(spec.id, {
-        body: make(model.body, bodyMaterial, true, true),
-        trim: make(model.trim, trimMaterial, false, true),
+        solid: make(model.solid, solidMaterial, true, true),
         glass: make(model.glass, glassMaterial, false, false),
-        lights: make(model.lights, lightsMaterial, false, false),
         aLights,
         count: 0,
       });
@@ -295,12 +311,10 @@ export class VehicleView {
       // 受损后车漆逐渐发暗
       const damage = 1 - vehicle.health / vehicle.spec.health;
       if (damage > 0) this.color.multiplyScalar(Math.max(0.45, 1 - damage * 0.55));
-      set.body.setMatrixAt(slot, this.matrix);
-      set.body.setColorAt(slot, this.color);
-      set.trim.setMatrixAt(slot, this.matrix);
-      set.glass.setMatrixAt(slot, this.matrix);
-      set.lights.setMatrixAt(slot, this.matrix);
       const occupied = vehicle.driver !== null;
+      set.solid.setMatrixAt(slot, this.matrix);
+      set.solid.setColorAt(slot, this.color);
+      set.glass.setMatrixAt(slot, this.matrix);
       set.aLights.setXYZ(slot, lightsOn && occupied ? 1 : 0, vehicle.braking || (vehicle.handbrake && Math.abs(vehicle.speed) > 0.5) ? 1 : 0, vehicle.siren ? 1 : 0);
 
       const spec = vehicle.spec;
@@ -335,12 +349,12 @@ export class VehicleView {
       }
     }
     for (const set of this.sets.values()) {
-      set.body.count = set.trim.count = set.glass.count = set.lights.count = set.count;
-      set.body.instanceMatrix.needsUpdate = true;
-      set.trim.instanceMatrix.needsUpdate = true;
+      set.solid.count = set.glass.count = set.count;
+      // 街上没有这个车型时不画，实例缓冲也不用传
+      if (set.count === 0) continue;
+      set.solid.instanceMatrix.needsUpdate = true;
       set.glass.instanceMatrix.needsUpdate = true;
-      set.lights.instanceMatrix.needsUpdate = true;
-      if (set.body.instanceColor) set.body.instanceColor.needsUpdate = true;
+      if (set.solid.instanceColor) set.solid.instanceColor.needsUpdate = true;
       set.aLights.needsUpdate = true;
     }
     this.wheels.count = wheelIndex;

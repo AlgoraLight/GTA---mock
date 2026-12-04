@@ -160,6 +160,45 @@ export class World {
       }
       cell.push(knock);
     }
+    this.createPickups();
+  }
+
+  /**
+   * 清空运行时状态，回到刚构造时的样子：角色、载具、事件、临时拾取物全部清掉，
+   * 被撞倒的道具立回原位。重开一局时调用；道具的实例矩阵由渲染层的 PropView.restore 还原。
+   */
+  reset(): void {
+    this.actors.length = 0;
+    this.vehicles.length = 0;
+    this.fx.length = 0;
+    this.propChanges.length = 0;
+    this.flyingProps.length = 0;
+    this.pickups.length = 0;
+    this.player = null;
+    this.gangProvoked = false;
+    this.time = 0;
+    let index = 0;
+    for (const prop of this.city.props) {
+      if (!KNOCKABLE.has(prop.type)) continue;
+      const knock = this.knockProps[index++];
+      knock.x = prop.x;
+      knock.y = prop.y;
+      knock.z = prop.z;
+      knock.yaw = prop.yaw;
+      knock.scale = prop.scale;
+      knock.vx = 0;
+      knock.vy = 0;
+      knock.vz = 0;
+      knock.spin = 0;
+      knock.tilt = 0;
+      knock.state = 0;
+    }
+    this.createPickups();
+  }
+
+  /** 按城市数据生成固定位置的拾取物（武器、生命、护甲、包裹） */
+  private createPickups(): void {
+    const { city } = this;
     city.pickups.forEach((spot, index) => {
       this.pickups.push({ id: index, kind: spot.kind as PickupKind, item: (spot.kind as WeaponId) ?? null, amount: 0, x: spot.x, y: this.groundAt(spot.x, spot.z), z: spot.z, active: true, respawnAt: 0, expireAt: 0 });
     });
@@ -409,6 +448,8 @@ export class World {
    */
   moveActor(actor: Actor, dt: number): void {
     const p = actor.pos;
+    const fromX = p.x;
+    const fromZ = p.z;
     const ground = groundHeight(this.city, p.x, p.z);
     const inWater = Number.isNaN(ground);
     actor.inWater = inWater;
@@ -447,7 +488,12 @@ export class World {
     p.x = this.push.x;
     p.z = this.push.z;
     for (const vehicle of this.vehicles) this.pushActorFromVehicle(actor, vehicle);
-    // 与其他角色软分离，避免叠在一起
+    // 与其他角色软分离，避免叠在一起；迎面相遇时各自往自己右侧让，否则会头顶头互相顶住、谁都走不过去
+    const moveX = actor.vel.x;
+    const moveZ = actor.vel.z;
+    const moveLength = Math.hypot(moveX, moveZ) || 1;
+    const hx = moveX / moveLength;
+    const hz = moveZ / moveLength;
     for (const other of this.actors) {
       if (other === actor || !other.alive || other.vehicle || other.state === 'down') continue;
       const dx = p.x - other.pos.x;
@@ -458,8 +504,17 @@ export class World {
       const push = (0.72 - d) * 0.5;
       p.x += (dx / d) * push;
       p.z += (dz / d) * push;
+      // 对方也在走、而且和我的方向相反：让路的幅度随「正对程度」增大
+      if (other.speed < 0.3) continue;
+      const headOn = Math.max(0, -(hx * other.vel.x + hz * other.vel.z) / other.speed);
+      if (headOn < 0.2) continue;
+      const side = (0.72 - d) * 0.45 * headOn;
+      p.x -= hz * side;
+      p.z += hx * side;
     }
     actor.speed = Math.hypot(actor.vel.x, actor.vel.z);
+    actor.movedX = p.x - fromX;
+    actor.movedZ = p.z - fromZ;
   }
 
   /** 把站在车身上（或被车门夹住）的角色推到车外 */
@@ -546,7 +601,9 @@ export class World {
     const hw = vehicle.spec.width / 2 + 0.35;
     const hl = vehicle.spec.length / 2 + 0.3;
     for (const actor of this.actors) {
-      if (actor.vehicle || (actor.state === 'dead' && actor.stateTime > 0.4)) continue;
+      // 已经被撞飞的等落地再说；刚被撞过的短时间内不再重复计算伤害
+      if (actor.vehicle || actor.airborne || (actor.state === 'dead' && actor.stateTime > 0.4)) continue;
+      if (this.time - actor.runOverAt < 0.6) continue;
       const dx = actor.pos.x - vehicle.pos.x;
       const dz = actor.pos.z - vehicle.pos.z;
       const reach = hl + 1;
@@ -554,15 +611,17 @@ export class World {
       if (actor.pos.y > vehicle.pos.y + 1.3 || actor.pos.y + 1.7 < vehicle.pos.y) continue;
       toVehicleLocal(vehicle, dx, dz, this.local);
       if (Math.abs(this.local.x) > hw || Math.abs(this.local.z) > hl) continue;
+      actor.runOverAt = this.time;
       actor.airborne = true;
       actor.vy = Math.min(8, 2.5 + speed * 0.16);
       actor.vel.set(vehicle.vel.x * 0.9, 0, vehicle.vel.z * 0.9);
       actor.pos.y += 0.1;
       this.emitFx('hit', actor.pos.x, actor.pos.y + 1, actor.pos.z, 1);
-      this.damageActor(actor, speed * 6 + 10, { player: vehicle.isPlayerDriven, vehicle, silent: true }, 0, 0, 0);
+      this.damageActor(actor, speed * 5 + 8, { player: vehicle.isPlayerDriven, vehicle, silent: true }, 0, 0, 0);
       if (vehicle.isPlayerDriven) this.crime(this.crimeFor(actor, !actor.alive) + 4);
-      vehicle.vel.x *= 0.965;
-      vehicle.vel.z *= 0.965;
+      // 撞到人只掉一点车速
+      vehicle.vel.x *= 0.93;
+      vehicle.vel.z *= 0.93;
     }
   }
 

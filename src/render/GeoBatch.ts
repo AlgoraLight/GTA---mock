@@ -107,6 +107,9 @@ export const PRIM = {
   cone: finalize(new THREE.ConeGeometry(0.5, 1, 10).translate(0, 0.5, 0)),
   /** 二十面体球：低多边形的树冠、岩石 */
   sphere: finalize(new THREE.IcosahedronGeometry(0.5, 1).translate(0, 0.5, 0)),
+  /** 只剩 20 个面的二十面体与两端开口的六棱管：远处替换成低模的道具用 */
+  blob: finalize(new THREE.IcosahedronGeometry(0.5, 0).translate(0, 0.5, 0)),
+  tube: finalize(new THREE.CylinderGeometry(0.5, 0.5, 1, 6, 1, true).translate(0, 0.5, 0)),
   /** 半球穹顶 */
   dome: finalize(new THREE.SphereGeometry(0.5, 14, 5, 0, Math.PI * 2, 0, Math.PI / 2)),
   prism: finalize(makePrism()),

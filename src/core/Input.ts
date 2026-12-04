@@ -97,6 +97,7 @@ export class Input {
     window.addEventListener('blur', this.onBlur);
     window.addEventListener('contextmenu', this.onContextMenu);
     document.addEventListener('pointerlockchange', this.onLockChange);
+    document.addEventListener('pointerlockerror', this.onLockError);
   }
 
   detach(): void {
@@ -109,6 +110,7 @@ export class Input {
     window.removeEventListener('blur', this.onBlur);
     window.removeEventListener('contextmenu', this.onContextMenu);
     document.removeEventListener('pointerlockchange', this.onLockChange);
+    document.removeEventListener('pointerlockerror', this.onLockError);
     this.canvas = null;
     this.clear();
   }
@@ -175,16 +177,21 @@ export class Input {
     this.wheelDelta = 0;
   }
 
-  /** 请求指针锁定。返回是否成功；失败时（例如浏览器在退出锁定后短暂拒绝）保持 free 模式。 */
-  async requestLock(): Promise<boolean> {
-    if (!this.canvas || !('pointerLockElement' in document)) return false;
+  /**
+   * 请求指针锁定。浏览器拒绝时（没有用户手势、权限不足等）退化为 free 模式：直接读鼠标位移，
+   * 视角还能转，代价是光标会碰到屏幕边缘。之后锁定成功会自动回到 locked 模式。
+   */
+  requestLock(): void {
+    if (!this.canvas || !('pointerLockElement' in document)) {
+      this.lookMode = 'free';
+      return;
+    }
     try {
       const result = this.canvas.requestPointerLock() as unknown as Promise<void> | undefined;
-      if (result && typeof result.then === 'function') await result;
-      // 状态以 pointerlockchange 事件为准，这里只确认没有抛错
-      return true;
+      // 新版浏览器返回 Promise，旧版只派发 pointerlockerror 事件
+      if (result && typeof result.then === 'function') result.catch(() => this.useFreeLook());
     } catch {
-      return false;
+      this.useFreeLook();
     }
   }
 
@@ -296,6 +303,14 @@ export class Input {
     if (locked) this.lookMode = 'locked';
     this.events.emit('lockChange', locked);
   };
+
+  private onLockError = (): void => {
+    this.useFreeLook();
+  };
+
+  private useFreeLook(): void {
+    this.lookMode = 'free';
+  }
 
   private wheelAccum = 0;
 }

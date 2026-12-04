@@ -150,6 +150,9 @@ const HUD_HTML = `
 <div id="map" class="screen"><div class="hint">按 M 或 Esc 关闭地图</div><canvas id="mapcanvas"></canvas></div>
 <div id="fade"></div>`;
 
+/** 「回到标题」按钮平时的文字；点过一次后换成确认警告 */
+const QUIT_LABEL = '回到标题';
+
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
   if (!node) throw new Error(`ui element #${id} is missing`);
@@ -208,6 +211,8 @@ export class HUD {
   private clockText = '';
   private lastHealth = 100;
   private readonly noteTimers: { node: HTMLElement; left: number }[] = [];
+  /** 「回到标题」点过一次、等玩家再点一次确认 */
+  private quitArmed = false;
 
   constructor(root: HTMLElement, private readonly city: CityData) {
     const style = document.createElement('style');
@@ -311,6 +316,11 @@ export class HUD {
 
   showPause(on: boolean): void {
     this.setScreen(this.pause, on);
+    if (on) {
+      // 每次打开菜单都从「未确认」开始
+      this.quitArmed = false;
+      el('btn-quit').textContent = QUIT_LABEL;
+    }
   }
 
   showHelp(on: boolean): void {
@@ -329,7 +339,16 @@ export class HUD {
     el('btn-help-back').onclick = actions.help;
     el('btn-resume').onclick = actions.resume;
     el('btn-map').onclick = actions.map;
-    el('btn-quit').onclick = actions.quit;
+    // 回到标题会丢掉上次存档之后的进度：第一次点只是亮出警告，再点一次才真的走
+    const quit = el('btn-quit');
+    quit.onclick = () => {
+      if (!this.quitArmed) {
+        this.quitArmed = true;
+        quit.textContent = '再点一次：未存档的进度会丢失';
+        return;
+      }
+      actions.quit();
+    };
   }
 
   setMoney(amount: number): void {
@@ -422,6 +441,13 @@ export class HUD {
     while (this.noteTimers.length > 5) {
       this.noteTimers.shift()!.node.remove();
     }
+  }
+
+  /** 清掉屏幕上的通知与中央大字（重开一局、读档时用） */
+  clearTransient(): void {
+    for (const note of this.noteTimers) note.node.remove();
+    this.noteTimers.length = 0;
+    this.bigTimer = 0;
   }
 
   /** 屏幕中央的大字，例如 WASTED */

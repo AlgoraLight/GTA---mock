@@ -71,7 +71,10 @@ export class CityView {
   readonly props: PropView;
   private readonly signalView: SignalView | null = null;
   private wheel: THREE.Group | null = null;
-  private readonly gondolas: THREE.Group[] = [];
+  private gondolas: THREE.InstancedMesh | null = null;
+  private gondolaRadius = 0;
+  private readonly gondola = new THREE.Object3D();
+  private readonly tint = new THREE.Color();
   private beams: THREE.Group | null = null;
   private beamMaterial: THREE.MeshBasicMaterial | null = null;
   private readonly clouds: THREE.InstancedMesh;
@@ -134,20 +137,21 @@ export class CityView {
     const bulbMesh = new THREE.Mesh(bulbs.build()!, this.materials.glow);
     wheel.add(bulbMesh);
 
+    // 吊舱合成一个实例网格（每个实例一种颜色）：各自是一个网格的话，主画面与阴影贴图里要多出二十多次绘制
     const gondolaGeometry = new GeoBatch();
     gondolaGeometry.add(PRIM.box, 0, -2.1 * radiusPx, 0, 1.5 * radiusPx, 1.5 * radiusPx, 1.6 * radiusPx, 0xffffff);
-    gondolaGeometry.add(PRIM.box, 0, -0.3 * radiusPx, 0, 0.14 * radiusPx, 1.2 * radiusPx, 0.14 * radiusPx, WHEEL_STEEL);
-    const gondolaGeometryBuilt = gondolaGeometry.build()!;
-    for (let k = 0; k < FERRIS_GONDOLAS; k++) {
-      const angle = (k / FERRIS_GONDOLAS) * Math.PI * 2;
-      const pivot = new THREE.Group();
-      pivot.position.set(Math.cos(angle) * radius, Math.sin(angle) * radius, 0);
-      const cabin = new THREE.Mesh(gondolaGeometryBuilt, new THREE.MeshLambertMaterial({ color: GONDOLA_COLORS[k % GONDOLA_COLORS.length] }));
-      cabin.castShadow = true;
-      pivot.add(cabin);
-      wheel.add(pivot);
-      this.gondolas.push(pivot);
-    }
+    // 吊杆的顶点色会跟着车舱一起被实例颜色染色，取接近白色的浅色，染完仍然像金属
+    gondolaGeometry.add(PRIM.box, 0, -0.3 * radiusPx, 0, 0.14 * radiusPx, 1.2 * radiusPx, 0.14 * radiusPx, 0xf4f4f0);
+    const gondolas = new THREE.InstancedMesh(gondolaGeometry.build()!, new THREE.MeshLambertMaterial({ vertexColors: true }), FERRIS_GONDOLAS);
+    gondolas.name = 'ferris-gondolas';
+    gondolas.castShadow = true;
+    gondolas.receiveShadow = true;
+    gondolas.frustumCulled = false;
+    gondolas.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    for (let k = 0; k < FERRIS_GONDOLAS; k++) gondolas.setColorAt(k, this.tint.setHex(GONDOLA_COLORS[k % GONDOLA_COLORS.length]));
+    wheel.add(gondolas);
+    this.gondolas = gondolas;
+    this.gondolaRadius = radius;
     this.wheel = wheel;
     this.group.add(wheel);
   }
@@ -179,13 +183,27 @@ export class CityView {
   }
 
   /**
-   * @param dt    距上一帧的秒数
-   * @param clock 全城共用的信号灯时钟（秒）
+   * @param camera 用来决定哪些道具实例要画
+   * @param dt     距上一帧的秒数
+   * @param clock  全城共用的信号灯时钟（秒）
    */
-  update(dt: number, clock: number, nightAmount: number): void {
+  update(camera: THREE.Camera, dt: number, clock: number, nightAmount: number): void {
     this.elapsed += dt;
-    if (this.wheel) this.wheel.rotation.z += dt * 0.16;
-    for (const gondola of this.gondolas) gondola.rotation.z = -this.wheel!.rotation.z;
+    this.props.update(camera);
+    if (this.wheel && this.gondolas) {
+      this.wheel.rotation.z += dt * 0.16;
+      // 吊舱挂在轮缘上跟着转，自身反向旋转以保持竖直
+      const turn = this.wheel.rotation.z;
+      const pose = this.gondola;
+      for (let k = 0; k < FERRIS_GONDOLAS; k++) {
+        const angle = (k / FERRIS_GONDOLAS) * Math.PI * 2 + turn;
+        pose.position.set(Math.cos(angle) * this.gondolaRadius, Math.sin(angle) * this.gondolaRadius, 0);
+        pose.rotation.set(0, 0, -turn);
+        pose.updateMatrix();
+        this.gondolas.setMatrixAt(k, pose.matrix);
+      }
+      this.gondolas.instanceMatrix.needsUpdate = true;
+    }
     if (this.beams) {
       this.beams.rotation.y = this.elapsed * 0.9;
       this.beamMaterial!.opacity = nightAmount * 0.16;

@@ -277,7 +277,8 @@ function safehouse(b: Build, rng: Rng, a: Area, out: AreaOutput): void {
   b.boxC(cx + 14, CURB_HEIGHT, cz + 3.56, 5, 2.3, 0.12, COLORS.white);
   b.quad(cx + 11.2, cz + 3.5, cx + 16.8, a.z1, CURB_HEIGHT + 0.02, MAT.texConcrete);
   b.quad(cx - 1.5, cz + 6, cx + 1.5, a.z1, CURB_HEIGHT + 0.02, MAT.texPaving);
-  scatterTrees(b, rng, a.x0 + 3, a.z0 + 3, a.x1 - 3, a.z1 - 3, 3, (x, z) => Math.abs(x - cx) < 20 && Math.abs(z - cz) < 9);
+  // 院子里不种树的位置：房子本身，以及门口正前方的走道——玩家就从门口出生，镜头不能被树冠挡住
+  scatterTrees(b, rng, a.x0 + 3, a.z0 + 3, a.x1 - 3, a.z1 - 3, 3, (x, z) => (Math.abs(x - cx) < 20 && Math.abs(z - cz) < 9) || (Math.abs(x - cx) < 7 && z > cz + 6 && z < cz + 26));
   out.places.push({ id: 'safehouse', kind: 'safehouse', x: cx, z: cz + 9, yaw: 0, radius: 1.6 });
 }
 

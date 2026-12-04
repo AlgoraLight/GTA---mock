@@ -39,6 +39,8 @@ export function installDebugApi(game: Game): DebugApi {
     ready: true,
     game,
     newGame() {
+      // 上一局还在进行时先退回标题画面，这样从任何状态都能重开一局
+      if (game.mode !== 'title') game.enterTitle();
       game.newGame();
     },
     teleport(x, z) {
@@ -84,6 +86,8 @@ export function installDebugApi(game: Game): DebugApi {
       const frames = Math.round(seconds * 60);
       for (let i = 0; i < frames; i++) {
         game.step(1 / 60);
+        // 特效事件平时由渲染一帧时消费并清空；只推进仿真时要手动清，否则会越积越多
+        game.world.endFrame();
         game.input.endFrame();
       }
     },

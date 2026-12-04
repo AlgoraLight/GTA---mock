@@ -1,8 +1,7 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { BloomOutputPass, BloomPass } from './Bloom';
 
 /**
  * 渲染器：WebGL 上下文、场景、相机、固定的几盏灯、后期处理与自适应分辨率。
@@ -15,6 +14,8 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 export interface QualitySettings {
   /** 是否开启 bloom */
   bloom: boolean;
+  /** 开启 bloom 时使用的抗锯齿方式（关闭 bloom 时走画布自带的抗锯齿） */
+  antialias: 'none' | 'fxaa' | 'msaa';
   /** 阴影贴图边长（像素），0 表示关闭阴影 */
   shadowMapSize: number;
   /** 阴影相机覆盖的半宽（米） */
@@ -26,9 +27,9 @@ export interface QualitySettings {
 }
 
 export const QUALITY_PRESETS: Record<'low' | 'medium' | 'high', QualitySettings> = {
-  low: { bloom: false, shadowMapSize: 1024, shadowExtent: 90, maxPixelRatio: 1, adaptive: true },
-  medium: { bloom: true, shadowMapSize: 2048, shadowExtent: 120, maxPixelRatio: 1.25, adaptive: true },
-  high: { bloom: true, shadowMapSize: 4096, shadowExtent: 150, maxPixelRatio: 2, adaptive: false },
+  low: { bloom: false, antialias: 'none', shadowMapSize: 1024, shadowExtent: 90, maxPixelRatio: 1, adaptive: true },
+  medium: { bloom: true, antialias: 'fxaa', shadowMapSize: 2048, shadowExtent: 120, maxPixelRatio: 1.25, adaptive: true },
+  high: { bloom: true, antialias: 'msaa', shadowMapSize: 4096, shadowExtent: 150, maxPixelRatio: 2, adaptive: false },
 };
 
 export interface RenderStats {
@@ -53,10 +54,18 @@ export class Renderer {
   readonly stats: RenderStats = { fps: 60, pixelRatio: 1, drawCalls: 0, triangles: 0 };
 
   private composer: EffectComposer | null = null;
+  private readonly bufferSize = new THREE.Vector2();
   private settings: QualitySettings = QUALITY_PRESETS.medium;
   private resolutionScale = 1;
   private avgFrame = 0.016;
   private checkTimer = 0;
+  /** 一个统计窗口里跑满刷新率与明显偏慢的帧数 */
+  private fastFrames = 0;
+  private slowFrames = 0;
+  /** 距上一次调整分辨率过了多久，以及试出来的分辨率上界（升上去就画不动的档位）及其有效期 */
+  private sinceChange = 100;
+  private ceiling = 1;
+  private ceilingTimer = 0;
   private readonly lightTarget = new THREE.Object3D();
 
   constructor(canvas: HTMLCanvasElement) {
@@ -117,16 +126,20 @@ export class Renderer {
     shadowCamera.bottom = -extent;
     shadowCamera.updateProjectionMatrix();
 
-    this.composer?.dispose();
-    this.composer = null;
+    if (this.composer) {
+      for (const pass of this.composer.passes) pass.dispose();
+      this.composer.dispose();
+      this.composer = null;
+    }
     if (settings.bloom) {
-      const size = this.gl.getDrawingBufferSize(new THREE.Vector2());
-      const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: 4 });
+      const size = this.gl.getDrawingBufferSize(this.bufferSize);
+      const samples = settings.antialias === 'msaa' ? 4 : 0;
+      const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples });
       const composer = new EffectComposer(this.gl, target);
       composer.addPass(new RenderPass(this.scene, this.camera));
-      const bloom = new UnrealBloomPass(new THREE.Vector2(size.x / 2, size.y / 2), 0.55, 0.6, 0.92);
+      const bloom = new BloomPass(size.x, size.y, 0.92);
       composer.addPass(bloom);
-      composer.addPass(new OutputPass());
+      composer.addPass(new BloomOutputPass(bloom, size.x, size.y, 0.34, 0.28, settings.antialias === 'fxaa'));
       this.composer = composer;
     }
     this.resize();
@@ -173,20 +186,45 @@ export class Renderer {
    * 返回是否发生了重设尺寸。
    */
   tick(dt: number): boolean {
+    // 超过 45 ms 的帧是被节流或卡住后的补帧，不代表渲染性能
     if (dt <= 0 || dt > 0.045) return false;
     this.stats.fps += (1 / dt - this.stats.fps) * 0.05;
     if (!this.settings.adaptive) return false;
+    // 标签页不可见时浏览器会把动画帧节流到很低的频率，这样的帧时间同样说明不了显卡忙不忙
+    if (document.visibilityState !== 'visible') {
+      this.avgFrame = 0;
+      this.fastFrames = 0;
+      this.slowFrames = 0;
+      this.checkTimer = 0;
+      return false;
+    }
     this.avgFrame += (dt - this.avgFrame) * 0.05;
+    if (dt > 0.02) this.slowFrames++;
+    else if (dt < 0.0185) this.fastFrames++;
     this.checkTimer += dt;
+    this.sinceChange += dt;
+    this.ceilingTimer -= dt;
+    if (this.ceilingTimer <= 0) this.ceiling = 1;
+    // 每 2.5 秒调一次，避免在阈值附近来回抖动
     if (this.checkTimer < 2.5) return false;
     this.checkTimer = 0;
-    const base = Math.min(window.devicePixelRatio || 1, this.settings.maxPixelRatio);
     let scale = this.resolutionScale;
-    // 平均帧时间超过 22 ms 降一档，低于 14.5 ms 且没到上限就升一档；每 2.5 秒最多调一次，避免在阈值附近来回抖动
-    if (this.avgFrame > 0.022) scale = Math.max(0.6, scale - 0.1);
-    else if (this.avgFrame < 0.0145 && base * scale < base - 0.01) scale = Math.min(1, scale + 0.1);
+    // 跑满刷新率的帧（60 Hz 下约 16.7 ms）占八成以上说明显卡有余量，升一档；慢帧比快帧还多才是画不动，降一档。
+    // 只看平均帧时间不行：60 Hz 屏幕上显卡再快，帧时间也降不到 16.7 ms 以下，降过的分辨率就永远升不回来。
+    if (this.fastFrames >= (this.fastFrames + this.slowFrames) * 0.8) scale = Math.min(this.ceiling, scale + 0.1);
+    else if (this.slowFrames > this.fastFrames && this.avgFrame > 0.022) {
+      scale = Math.max(0.6, scale - 0.1);
+      // 刚升上去就又画不动：记住这个上界，半分钟内不再往上试
+      if (this.sinceChange < 6) {
+        this.ceiling = scale;
+        this.ceilingTimer = 30;
+      }
+    }
+    this.fastFrames = 0;
+    this.slowFrames = 0;
     if (scale === this.resolutionScale) return false;
     this.resolutionScale = scale;
+    this.sinceChange = 0;
     this.resize();
     return true;
   }

@@ -92,6 +92,8 @@ export class Game {
   private lastStars = 0;
   private flash = 0;
   private helpReturn: Mode = 'title';
+  /** 游戏自己申请了解除指针锁定、对应的事件还没到：事件到了也不当作玩家按 Esc 掉了锁定 */
+  private unlockRequested = false;
   private readonly markers: Marker[] = [];
   private readonly blips: Blip[] = [];
 
@@ -107,14 +109,23 @@ export class Game {
     this.police = new PoliceSystem(this.world);
     this.traffic = new TrafficSystem(this.world);
     this.missions = new MissionSystem(this.world, this.police, this.player, createMissions(this.world));
-    this.activities = new Activities(root, this.world, this.player, this.police);
+    // 界面容器先交给 HUD 重写，再挂商店面板，否则会被 HUD 的 innerHTML 抹掉
     this.hud = new HUD(root, this.city);
+    this.activities = new Activities(root, this.world, this.player, this.police);
     this.wire();
     this.applySettings();
     this.input.attach(canvas);
     this.input.events.on('lockChange', (locked) => {
-      if (!locked && this.mode === 'playing') this.pause();
+      if (locked) return;
+      // 解锁是游戏自己申请的就不算数：回标题画面后紧接着开新一局时，这个事件会比新一局晚到
+      if (this.unlockRequested) {
+        this.unlockRequested = false;
+        return;
+      }
+      if (this.mode === 'playing') this.pause();
     });
+    // 游玩中没能锁定鼠标（比如按 Esc 关地图，浏览器不把 Esc 当作用户手势）：点一下画面重新锁定
+    canvas.addEventListener('mousedown', this.onCanvasDown);
     window.addEventListener('keydown', this.onMenuKey);
     window.addEventListener('resize', this.onResize);
     this.enterTitle();
@@ -129,6 +140,7 @@ export class Game {
       else if (stars === 0 && this.lastStars > 0) hud.notify('通缉已解除');
       this.lastStars = stars;
     };
+    missions.onStarted = (mission) => hud.showMissionTitle(mission.title);
     missions.onPassed = (mission) => this.onMissionPassed(mission);
     missions.onFailed = (reason) => {
       if (!this.suppressFail) hud.showBig('MISSION FAILED', reason, '#c9c9c9', 3.5);
@@ -136,7 +148,10 @@ export class Game {
     };
     player.onNotify = (text, kind) => hud.notify(text, kind);
     activities.onBought = (text) => hud.notify(text, 'money');
+    activities.onClose = () => this.resume();
     activities.onSaved = () => {
+      // 在安全屋睡一觉：时间前进 6 小时
+      this.dayNight.setHour(this.dayNight.hour + 6);
       this.save();
       hud.notify('已存档：生命回满，时间前进了 6 小时');
     };
@@ -169,14 +184,21 @@ export class Game {
     return this.world.city.places.find((p) => p.id === id) ?? { x: 0, z: 0 };
   }
 
+  private releaseLock(): void {
+    if (document.pointerLockElement == null) return;
+    this.unlockRequested = true;
+    this.input.exitLock();
+  }
+
   enterTitle(): void {
     const a = this.player.actor;
-    if (a.vehicle) this.world.leaveVehicle(a);
+    // 连 PlayerSystem 那边的「我开着哪辆车」一起清掉，否则标题画面上还会响着引擎声、亮着车灯
+    this.player.exitVehicle(this.world);
     const index = this.world.actors.indexOf(a);
     if (index >= 0) this.world.actors.splice(index, 1);
     this.world.player = null;
-    this.missions.active = null;
-    this.missions.dialog = null;
+    this.police.standDown();
+    this.missions.reset();
     this.dialogLines = null;
     this.setMode('title');
     this.hud.showTitle(true, hasSave());
@@ -186,19 +208,24 @@ export class Game {
     this.hud.letterbox(false);
     this.hud.setSubtitle('', '');
     this.activities.closeShop();
-    this.input.exitLock();
+    this.releaseLock();
     this.dayNight.setHour(18.2);
   }
 
   private begin(): void {
     this.audio.unlock();
+    // 清掉标题画面或上一局留下的车辆、行人、警察与事件，再把玩家周围的街道填满
+    this.world.reset();
+    this.traffic.reset();
+    this.cityView.props.restore();
     const spawn = this.place('safehouse');
     this.player.reset(this.world, spawn.x, spawn.z + 3.2, Math.PI);
+    this.traffic.populate(spawn.x, spawn.z + 3.2, Math.PI, DENSITY);
     this.police.clear();
     this.lastStars = 0;
     this.lastDistrict = '';
-    this.missions.active = null;
-    this.missions.timer = null;
+    this.missions.reset();
+    this.hud.clearTransient();
     this.hud.showTitle(false);
     this.hud.showHelp(false);
     this.timeScale = 1;
@@ -221,6 +248,7 @@ export class Game {
       state.reserve = 0;
     }
     ps.collectedPackages.clear();
+    Object.assign(ps.stats, { kills: 0, copKills: 0, carsJacked: 0, missionsPassed: 0, packages: 0, wasted: 0, busted: 0 });
     this.missions.completed.clear();
     this.dayNight.setHour(15);
     this.begin();
@@ -243,16 +271,17 @@ export class Game {
     Object.assign(ps.stats, data.stats);
     this.missions.completed.clear();
     for (const id of data.completed) this.missions.completed.add(id);
-    for (const pickup of this.world.pickups) if (data.packages.includes(pickup.id)) pickup.active = false;
     this.dayNight.setHour(data.hour);
     this.begin();
+    // begin 会重建全部拾取物，找回来的包裹要在这之后再去掉
+    for (const pickup of this.world.pickups) if (data.packages.includes(pickup.id)) pickup.active = false;
   }
 
   pause(): void {
     if (this.mode !== 'playing') return;
     this.setMode('paused');
     this.hud.showPause(true);
-    this.input.exitLock();
+    this.releaseLock();
   }
 
   resume(): void {
@@ -265,11 +294,13 @@ export class Game {
     if (this.mode === 'help') {
       this.hud.showHelp(false);
       if (this.helpReturn === 'paused') this.setMode('paused');
+      else if (this.helpReturn === 'playing') this.resume();
       else this.setMode('title');
       return;
     }
-    if (this.mode !== 'title' && this.mode !== 'paused') return;
+    if (this.mode !== 'title' && this.mode !== 'paused' && this.mode !== 'playing') return;
     this.helpReturn = this.mode;
+    if (this.mode === 'playing') this.releaseLock();
     this.setMode('help');
     this.hud.showHelp(true);
   }
@@ -278,7 +309,7 @@ export class Game {
     if (this.mode !== 'playing') return;
     this.setMode('map');
     this.hud.showMap(true);
-    this.input.exitLock();
+    this.releaseLock();
   }
 
   private closeMap(): void {
@@ -290,7 +321,8 @@ export class Game {
   /** 被浪费或被捕：慢动作、大字提示，片刻后在医院或警察局外重生 */
   private onDown(kind: 'wasted' | 'busted'): void {
     if (this.mode !== 'playing') return;
-    this.suppressFail = true;
+    // 任务因死亡或被捕而中止时不另出「任务失败」的大字；没有任务在身时要把这个标志留着不动，否则下一次真正的失败会被它吞掉
+    this.suppressFail = this.missions.active !== null;
     this.missions.abort('');
     this.setMode(kind);
     this.timeScale = 0.35;
@@ -302,13 +334,14 @@ export class Game {
       this.player.stats.busted++;
       this.hud.showBig('BUSTED', '被捕了', '#5b8def', 6);
     }
-    this.input.exitLock();
+    // 指针锁定留着不动：重生是在主循环里触发的，没有用户手势，到那时再申请会被浏览器拒绝，鼠标就转不动视角了
   }
 
   /** 在指定地点外重生：回满生命、清空通缉、扣掉一成现金 */
   private respawn(id: 'hospital' | 'police'): void {
     const a = this.player.actor;
-    if (a.vehicle) this.world.leaveVehicle(a);
+    // 车毁人亡时角色早已被从车里甩出来，但 PlayerSystem 还记着那辆车：不清理的话相机和操控会一直绑在残骸上
+    this.player.exitVehicle(this.world);
     const spot = this.place(id);
     a.pos.set(spot.x, this.world.groundAt(spot.x, spot.z + 2.2), spot.z + 2.2);
     a.yaw = Math.PI;
@@ -329,6 +362,8 @@ export class Game {
     this.hud.letterbox(false);
     this.dialogLines = null;
     this.setMode('playing');
+    // 死在哪儿的街道不用留着了：把新位置周围的车辆与行人一次填满
+    this.traffic.refocus(a.pos.x, a.pos.z, Math.PI, DENSITY);
     void this.input.requestLock();
     this.hud.notify(id === 'hospital' ? '你在医院外醒来，付了一成现金的医药费' : '你被释放了，交了一成现金的保释金', 'wanted');
   }
@@ -442,7 +477,7 @@ export class Game {
         } else if (this.input.actionHit('interact')) {
           if (this.activities.interact()) {
             this.setMode('shop');
-            this.input.exitLock();
+            this.releaseLock();
           }
         }
       }
@@ -459,7 +494,8 @@ export class Game {
     }
     this.world.updateVehicles(dt);
     this.world.sweep();
-    if (playing && this.missions.dialog && this.dialogLines === null) this.startDialog(this.missions.dialog, true);
+    // 任务的对白优先：上一个任务的收尾对白还没播完时直接接管
+    if (playing && this.missions.dialog && (!this.dialogLines || !this.dialogBlocking)) this.startDialog(this.missions.dialog, true);
     this.updateDialog(real);
   }
 
@@ -474,6 +510,8 @@ export class Game {
       if (place.kind !== 'safehouse' && place.kind !== 'gunshop' && place.kind !== 'spray') continue;
       const d2 = (place.x - player.pos.x) ** 2 + (place.z - player.pos.z) ** 2;
       if (d2 > 260 * 260) continue;
+      // 人已经到了门口就不再画光柱：相机贴得很近时半透明的柱子会糊住整个画面
+      if (d2 < 5.5 * 5.5) continue;
       const color = place.kind === 'safehouse' ? '#67c46a' : place.kind === 'gunshop' ? '#ff9a3c' : '#39d6e8';
       markers.push({ x: place.x, y: NaN, z: place.z, radius: place.kind === 'spray' ? 4.5 : 1.5, color });
     }
@@ -530,8 +568,9 @@ export class Game {
       exposure: this.renderer.exposure,
     });
     this.night.uTime.value = this.world.time;
-    this.cityView.update(real, this.world.time, nightAmount);
+    // 先让被撞动的道具换上新姿态，再按镜头筛选这一帧要画的道具实例
     for (const prop of this.world.propChanges) this.cityView.props.applyKnock(prop);
+    this.cityView.update(camera, real, this.world.time, nightAmount);
     this.characters.sync(this.world);
     this.vehicleView.sync(this.world, nightAmount);
     this.effects.process(this.world.fx);
@@ -673,6 +712,8 @@ export class Game {
     if (this.mode === 'map' && (code === 'Escape' || code === 'KeyM' || code === 'Tab')) {
       event.preventDefault();
       this.closeMap();
+    } else if (this.mode === 'paused' && code === 'Slash') {
+      this.toggleHelp();
     } else if (this.mode === 'paused' && code === 'Escape') {
       this.resume();
     } else if (this.mode === 'shop' && code === 'Escape') {
@@ -692,6 +733,10 @@ export class Game {
 
   private onResize = (): void => {
     this.renderer.resize();
+  };
+
+  private onCanvasDown = (): void => {
+    if (this.mode === 'playing' && !this.input.pointerLocked) this.input.requestLock();
   };
 
   dispose(): void {

@@ -1,6 +1,6 @@
 import { angleDiff, clamp, dampAngle, yawFromDir } from '@/core/math';
 import { WEAPONS } from '@/data/gameplay';
-import { Actor } from '@/entities/Actor';
+import { Actor, steerPastObstacle } from '@/entities/Actor';
 import { Vehicle } from '@/entities/Vehicle';
 import { aiShoot } from '@/systems/PlayerSystem';
 import { chooseNext, followLane, randomLook, type LaneResult } from '@/systems/TrafficSystem';
@@ -29,6 +29,7 @@ const RESPONSE: readonly (readonly [number, number])[] = [
 
 const roadPoint = { x: 0, z: 0, yaw: 0, axis: 'ns' as 'ns' | 'ew', dist: 0 };
 const lane: LaneResult = { steer: 0, throttle: 0, brake: 0, progress: 0 };
+const steering = { x: 0, z: 0 };
 
 /** 该位置是否在玩家（相机）的视野里 */
 function inView(x: number, z: number, focusX: number, focusZ: number, viewYaw: number): boolean {
@@ -37,6 +38,22 @@ function inView(x: number, z: number, focusX: number, focusZ: number, viewYaw: n
   const dist = Math.hypot(dx, dz);
   if (dist < 40) return true;
   return (-Math.sin(viewYaw) * dx - Math.cos(viewYaw) * dz) / (dist || 1) > 0.35;
+}
+
+/** 从路口 b 驶离时，在不走回头路的前提下选离 (x, z) 最近的那条路 */
+function towardPoint(net: World['city']['roadNetwork'], b: number, previous: number, x: number, z: number): number {
+  let best = previous;
+  let bestDistance = Infinity;
+  for (const edgeId of net.nodes[b].edges) {
+    const other = net.nodes[net.otherEnd(net.edges[edgeId], b)];
+    if (other.id === previous) continue;
+    const d2 = (other.x - x) ** 2 + (other.z - z) ** 2;
+    if (d2 < bestDistance) {
+      bestDistance = d2;
+      best = other.id;
+    }
+  }
+  return best;
 }
 
 /** 找出位置 (x, z) 沿方向 d 行驶时身后与前方的两个路口 */
@@ -195,19 +212,23 @@ export class PoliceSystem {
     for (const vehicle of world.vehicles) {
       if (vehicle.controller !== 'police' || vehicle.wrecked) continue;
       const distance = Math.hypot(vehicle.pos.x - px, vehicle.pos.z - pz);
-      if (this.stars === 0) {
-        if (distance > 60) this.retire(vehicle);
-        else vehicle.controller = 'none';
-        continue;
-      }
-      cars++;
-      if (distance > farthestCarDistance) {
-        farthestCarDistance = distance;
-        farthestCar = vehicle;
+      if (this.stars !== 0) {
+        cars++;
+        if (distance > farthestCarDistance) {
+          farthestCarDistance = distance;
+          farthestCar = vehicle;
+        }
+      } else if (distance > 60) this.retire(vehicle);
+      else {
+        // 留在原地的警车熄火，车里的人下来待命，走远后再回收
+        this.unload(vehicle);
+        this.park(vehicle);
       }
     }
     for (const actor of world.actors) {
       if (actor.role !== 'cop' || !actor.alive) continue;
+      // 坐在警车里的警察随车行动，不占步警的名额；否则超编时被裁掉的恰恰是还在赶路的那几个
+      if (actor.vehicle) continue;
       const distance = Math.hypot(actor.pos.x - px, actor.pos.z - pz);
       if (this.stars === 0) {
         if (distance > 45) actor.remove = true;
@@ -235,7 +256,7 @@ export class PoliceSystem {
       const dist = 100 + Math.random() * 70;
       const x = px + Math.cos(angle) * dist;
       const z = pz + Math.sin(angle) * dist;
-      if (!net.snapToRoad(x, z, roadPoint) || roadPoint.dist > 2.5 || inView(x, z, px, pz, viewYaw)) continue;
+      if (!net.snapToRoad(x, z, roadPoint) || roadPoint.dist > 14 || inView(x, z, px, pz, viewYaw)) continue;
       const d = roadPoint.axis === 'ns' ? (pz < z ? 3 : 2) : px < x ? 0 : 1;
       if (!nodesAlong(net, roadPoint.x, roadPoint.z, d, this.nodes)) continue;
       const type = this.stars >= 5 && Math.random() < 0.35 ? 'swat' : 'police';
@@ -291,48 +312,60 @@ export class PoliceSystem {
     vehicle.deployCooldown -= dt;
 
     if (vehicle.reverseTime > 0) {
-      // 倒车脱困：倒车时反打方向把车头甩向目标
       vehicle.reverseTime -= dt;
       vehicle.throttle = 0;
       vehicle.brake = 1;
+      vehicle.steerInput = vehicle.reverseSteer;
       vehicle.handbrake = false;
+      vehicle.haltTime = 0;
       return;
     }
     vehicle.stuckTime = Math.abs(vehicle.speed) < 1 && vehicle.throttle > 0.5 ? vehicle.stuckTime + dt : 0;
-    if (vehicle.stuckTime > 1.3) {
-      vehicle.reverseTime = 1.0;
-      vehicle.stuckTime = 0;
-    }
+    vehicle.haltTime = Math.abs(vehicle.speed) < 1.5 ? vehicle.haltTime + dt : 0;
 
-    const playerOnFoot = !player.vehicle;
-    if (playerOnFoot && dist < 15 && Math.abs(vehicle.speed) < 3 && vehicle.deployCooldown <= 0) {
-      // 下车步战
+    // 下车步战：开到近处停下；玩家的车停着不动（等灯、抛锚）时也下车来抓人；
+    // 步行的玩家在 45 米内而警车停滞太久（被堵住、贴着墙）同样下车，不坐在车里干等
+    const target = player.vehicle;
+    const playerOnFoot = !target;
+    const targetStopped = !target || Math.abs(target.speed) < 1.5;
+    const arrive = dist < 20 || (playerOnFoot && dist < 45 && vehicle.haltTime > 1.2);
+    if (arrive && targetStopped && Math.abs(vehicle.speed) < 3.5 && vehicle.deployCooldown <= 0) {
       vehicle.deployCooldown = 8;
-      for (const cop of [...vehicle.passengers]) {
-        if (!cop) continue;
-        world.leaveVehicle(cop);
+      const crew = [...vehicle.passengers].filter((cop): cop is Actor => cop !== null);
+      this.unload(vehicle);
+      for (const cop of crew) {
         cop.setState('chase');
         cop.threatX = tx;
         cop.threatZ = tz;
       }
-      vehicle.controller = 'none';
-      vehicle.siren = false;
-      vehicle.brake = 1;
-      vehicle.throttle = 0;
+      this.park(vehicle);
       return;
     }
 
-    const direct = dist < 62 && (dist < 24 || world.lineOfSight(vehicle.pos.x, vehicle.pos.y + 1.5, vehicle.pos.z, tx, player.pos.y + 1.2, tz));
+    if (vehicle.stuckTime > 1.3) {
+      // 倒车脱困：倒车时反打方向，车头才会甩向目标
+      const err = angleDiff(vehicle.yaw, yawFromDir(tx - vehicle.pos.x, tz - vehicle.pos.z));
+      vehicle.reverseSteer = -clamp(err * 2.4, -1, 1);
+      vehicle.reverseTime = 1.0;
+      vehicle.stuckTime = 0;
+      return;
+    }
+
+    // 看得见玩家（或者已经贴得很近）就直接逼近；隔着建筑时沿路网绕行
+    const direct = dist < 62 && (dist < 14 || world.lineOfSight(vehicle.pos.x, vehicle.pos.y + 1.5, vehicle.pos.z, tx, player.pos.y + 1.2, tz));
     if (direct) {
-      const lead = player.vehicle ? 0.35 : 0.1;
+      const lead = target ? 0.35 : 0.1;
       const gx = tx + player.vel.x * lead;
       const gz = tz + player.vel.z * lead;
       const err = angleDiff(vehicle.yaw, yawFromDir(gx - vehicle.pos.x, gz - vehicle.pos.z));
-      vehicle.steerInput = clamp(err * 2.6, -1, 1);
-      // 已经冲过头顶：倒车掉头
+      // 目标已经在身后：刹住再倒车掉头（倒车时反打方向）
       const overshoot = Math.abs(err) > 2.2 && dist < 12;
-      vehicle.throttle = overshoot || (playerOnFoot && dist < 9) ? 0 : 1;
-      vehicle.brake = overshoot || (playerOnFoot && dist < 9) ? 1 : 0;
+      vehicle.steerInput = overshoot ? -clamp(err * 2.4, -1, 1) : clamp(err * 2.6, -1, 1);
+      // 玩家步行：按剩余距离收油，停在 16 米外，不撞人；玩家开车：追上去挤撞，相对车速封顶
+      const limit = playerOnFoot ? Math.min(14, Math.sqrt(12 * Math.max(0, dist - 16))) : Math.min(vehicle.spec.cruise * 1.6, Math.abs(target!.speed) + 9);
+      const diff = (overshoot ? 0 : limit) - vehicle.speed;
+      vehicle.throttle = overshoot ? 0 : clamp(diff * 0.4, 0, 1);
+      vehicle.brake = overshoot ? 1 : clamp(-diff * 0.3, 0, 1);
       vehicle.handbrake = false;
       vehicle.path = null;
       return;
@@ -344,8 +377,8 @@ export class PoliceSystem {
       vehicle.routeTimer = 1.6;
       const from = net.nearestNode(vehicle.pos.x, vehicle.pos.z);
       const to = net.nearestNode(tx, tz);
-      const path = from && to ? net.findPath(from.node.id, to.node.id) : null;
-      if (path && path.length >= 2) {
+      const path = from && to ? this.route(net, vehicle, from.node.id, to.node.id) : null;
+      if (path) {
         vehicle.path = path;
         vehicle.pathIndex = 0;
       }
@@ -353,14 +386,65 @@ export class PoliceSystem {
     const path = vehicle.path;
     if (!path) return;
     const index = Math.min(vehicle.pathIndex, path.length - 2);
-    let ahead = path[index + 2];
-    if (ahead === undefined) ahead = chooseNext(net, path[index + 1], path[index]);
+    // 路线只剩最后一段时，过了路口往哪边开选最靠近玩家的那条路
+    const ahead = path[index + 2] ?? towardPoint(net, path[index + 1], path[index], tx, tz);
     followLane(net, vehicle, path[index], path[index + 1], ahead, vehicle.lane, vehicle.spec.cruise * 1.6, lane);
     vehicle.steerInput = lane.steer;
     vehicle.throttle = lane.throttle;
     vehicle.brake = lane.brake;
     vehicle.handbrake = false;
     if (lane.progress > 0 && vehicle.pathIndex < path.length - 2) vehicle.pathIndex++;
+  }
+
+  /**
+   * 从警车到目标点的路口序列。两者离同一个路口最近时没有路可寻，
+   * 就以离警车最近的相邻路口为起点，沿那段路开到该路口。
+   */
+  private route(net: World['city']['roadNetwork'], vehicle: Vehicle, from: number, to: number): number[] | null {
+    if (from !== to) {
+      const path = net.findPath(from, to);
+      return path && path.length >= 2 ? path : null;
+    }
+    let best = -1;
+    let bestDistance = Infinity;
+    for (const edgeId of net.nodes[to].edges) {
+      const other = net.nodes[net.otherEnd(net.edges[edgeId], to)];
+      const d2 = (other.x - vehicle.pos.x) ** 2 + (other.z - vehicle.pos.z) ** 2;
+      if (d2 < bestDistance) {
+        bestDistance = d2;
+        best = other.id;
+      }
+    }
+    return best < 0 ? null : [best, to];
+  }
+
+  /** 让警车里的人全部下车（落在车身右侧），不动车辆本身 */
+  private unload(vehicle: Vehicle): void {
+    for (const cop of [...vehicle.passengers]) if (cop) this.world.leaveVehicle(cop);
+  }
+
+  /** 让警车熄火停在原地。没有控制器再给它写驾驶输入，必须清零并拉起手刹，否则它会按最后的油门一直冲出去 */
+  private park(vehicle: Vehicle): void {
+    vehicle.controller = 'none';
+    vehicle.siren = false;
+    vehicle.throttle = 0;
+    vehicle.brake = 0;
+    vehicle.steerInput = 0;
+    vehicle.handbrake = true;
+    vehicle.path = null;
+  }
+
+  /** 收队：立刻回收全部警车与步警（回到标题画面时用） */
+  standDown(): void {
+    this.heat = 0;
+    this.blinking = false;
+    this.unseen = 0;
+    if (this.stars !== 0) {
+      this.stars = 0;
+      this.onChange(0);
+    }
+    for (const vehicle of this.world.vehicles) if (vehicle.controller === 'police') this.retire(vehicle);
+    for (const actor of this.world.actors) if (actor.role === 'cop') actor.remove = true;
   }
 
   /** 步警：追向玩家；一星贴身逮捕，两星起在射程内开枪 */
@@ -400,18 +484,22 @@ export class PoliceSystem {
     const shooting = this.stars >= 2 && dist < 34;
     const stopAt = shooting ? 7 : 1.1;
     if (dist > stopAt) {
-      cop.vel.x = (dx / dist) * 6.4;
-      cop.vel.z = (dz / dist) * 6.4;
+      steerPastObstacle(cop, dx / dist, dz / dist, dt, steering);
+      cop.vel.x = steering.x * 6.4;
+      cop.vel.z = steering.z * 6.4;
     } else {
       cop.vel.x = 0;
       cop.vel.z = 0;
     }
+    // 刚举枪对准玩家：先有个反应时间再开第一枪
+    if (!cop.aiming && this.stars >= 2) cop.fireCooldown = Math.max(cop.fireCooldown, 0.5 + Math.random() * 0.6);
     cop.aiming = this.stars >= 2;
     cop.aimYaw = aim;
     cop.setState('chase');
     if (shooting && cop.fireCooldown <= 0 && world.lineOfSight(cop.pos.x, cop.pos.y + 1.5, cop.pos.z, px, py + 1.2, pz)) {
-      cop.fireCooldown = 1.0 + Math.random() * 0.9;
-      aiShoot(world, cop, player, WEAPONS.pistol, clamp(0.8 - dist * 0.02, 0.18, 0.8));
+      cop.fireCooldown = 1.2 + Math.random() * 1.0;
+      // 枪法随星级变准，离得越远越打不中
+      aiShoot(world, cop, player, WEAPONS.pistol, clamp(0.25 + this.stars * 0.06 - dist * 0.012, 0.08, 0.55));
     }
   }
 }
