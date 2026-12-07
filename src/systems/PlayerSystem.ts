@@ -252,6 +252,11 @@ export class PlayerSystem {
     this.reloading = spec.reloadTime;
   }
 
+  /** 直接切到一把已经持有的武器（支线活动发枪之后用）；没持有的不变 */
+  equip(id: WeaponId): void {
+    if (this.weapons[id].owned) this.selectWeapon(id);
+  }
+
   private selectWeapon(id: WeaponId): void {
     if (!this.weapons[id].owned || id === this.weapon) return;
     this.weapon = id;

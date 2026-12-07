@@ -1,11 +1,14 @@
 import { SHOP_WEAPONS, WEAPONS, type WeaponId } from '@/data/gameplay';
 import type { PlayerSystem } from '@/systems/PlayerSystem';
 import type { PoliceSystem } from '@/systems/PoliceSystem';
+import { SideActivities } from '@/systems/SideActivities';
+import type { MissionBlip, MissionMarker } from '@/systems/MissionSystem';
 import type { World } from '@/World';
 
 /**
  * 城市里的固定互动点：武器店、喷漆店、安全屋。
- * 走到（或把车开到）标记附近时给出提示，按 E 触发。
+ * 走到（或把车开到）标记附近时给出提示，按 E 触发。出租车任务、暴走挑战与特技坡道（SideActivities）
+ * 也挂在这里：游戏只认这一个入口，提示、互动与每帧更新都从这里转过去。
  */
 
 const SPRAY_COST = 100;
@@ -24,6 +27,8 @@ export class Activities {
   shopOpen = false;
   onBought: (text: string) => void = () => {};
   onSaved: () => void = () => {};
+  /** 支线活动 */
+  readonly side: SideActivities;
   /** 玩家点了「离开」：界面关闭后由游戏回到游玩状态 */
   onClose: () => void = () => {};
 
@@ -33,6 +38,7 @@ export class Activities {
     private readonly players: PlayerSystem,
     private readonly police: PoliceSystem,
   ) {
+    this.side = new SideActivities(world, players);
     this.shopNode = document.createElement('div');
     this.shopNode.id = 'shop';
     this.shopNode.className = 'screen';
@@ -77,9 +83,37 @@ export class Activities {
   /** 当前可以触发的互动提示；没有则返回空串 */
   prompt(): string {
     if (this.nearGunshop()) return '按 E 进店购买武器与护甲';
-    if (this.nearSpray()) return `按 E 喷漆修车并消除通缉（$${SPRAY_COST}）`;
+    if (this.nearSpray()) return `按 E 喷漆修车并消除通缉（${SPRAY_COST}）`;
     if (this.nearSafehouse()) return '按 E 进入安全屋：存档、回血、时间前进 6 小时';
-    return '';
+    return this.side.prompt();
+  }
+
+  /** 每帧推进支线活动（要在人行道系统之后） */
+  update(dt: number): void {
+    this.side.update(dt);
+  }
+
+  /** 重开一局、读档或回到标题时调用 */
+  reset(): void {
+    this.closeShop();
+    this.side.reset();
+  }
+
+  get markers(): MissionMarker[] {
+    return this.side.markers;
+  }
+
+  get blips(): MissionBlip[] {
+    return this.side.blips;
+  }
+
+  /** 进行中的支线活动的目标文字与倒计时；没有活动时为空串 / null */
+  get objective(): string {
+    return this.side.objective;
+  }
+
+  get timer(): number | null {
+    return this.side.timer;
   }
 
   /** 步行走到安全屋门口 */
@@ -114,7 +148,7 @@ export class Activities {
       this.onSaved();
       return false;
     }
-    return false;
+    return this.side.interact();
   }
 
   private items(): ShopItem[] {

@@ -33,6 +33,8 @@ import { FACADE, MAT, type ElevatedZone, type Pond, type Ramp, type Rect } from 
  */
 
 const RAMP_WALL_COLOR = 0xb5aea2;
+/** 坡道高端端墙的高度（不含路缘）：拦得住地面上的车与人，拦不住已经开上坡的车 */
+const RAMP_END_WALL = 0.6;
 /** 水下桩基的底面高度 */
 const WATER_FLOOR = -2.5;
 /** 桥面两侧栏杆的高度（含人行道） */
@@ -67,12 +69,14 @@ function rampColliders(b: Build, ramp: Ramp): void {
       );
     }
   }
-  // 尾端端墙（楔形的立面）
+  // 高端的端墙（楔形的立面）：只拦底部。要做到坡道顶的话，车冲到顶端就撞墙了，飞不出去。
+  // 载具的碰撞高度是从车轮上方 0.25 米到 1.5 米，而车开在坡道上时车轮离顶端还有半个车身，
+  // 车身已经比顶端低了一截，所以矮墙拦得住地面上的车，拦不住正在往上开的车
   const ex = ramp.x + fx * (ramp.length / 2);
   const ez = ramp.z + fz * (ramp.length / 2);
   const wx = rx * (ramp.width / 2);
   const wz = rz * (ramp.width / 2);
-  b.solid(Math.min(ex - wx, ex + wx) - 0.3, Math.min(ez - wz, ez + wz) - 0.3, Math.max(ex - wx, ex + wx) + 0.3, Math.max(ez - wz, ez + wz) + 0.3, 0, CURB_HEIGHT + ramp.height, COLLISION_TAG.wall);
+  b.solid(Math.min(ex - wx, ex + wx) - 0.3, Math.min(ez - wz, ez + wz) - 0.3, Math.max(ex - wx, ex + wx) + 0.3, Math.max(ez - wz, ez + wz) + 0.3, 0, CURB_HEIGHT + RAMP_END_WALL, COLLISION_TAG.wall);
 }
 
 /** 特技坡道的可见部分：楔形主体与顶端的黄色警示条 */

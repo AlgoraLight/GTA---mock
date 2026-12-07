@@ -12,7 +12,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "smoke": "node tools/smoke.mjs",
-    "smoke:dist": "node tools/smoke.mjs --dist"
+    "smoke:dist": "node tools/smoke.mjs --dist",
+    "smoke:file": "node tools/smoke.mjs --file"
   },
   "dependencies": {
     "three": "^0.187.0"

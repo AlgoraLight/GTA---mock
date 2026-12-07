@@ -1,23 +1,23 @@
 # NEON BAY 技术架构
 
-面向维护者的实现说明：技术栈、代码结构、关键约定、性能策略、测试方式与扩展方法。玩法内容见 [design.md](design.md)。
+面向维护者的实现说明：技术栈、代码结构、关键约定、渲染与性能策略、仿真系统、测试方式与扩展方法。玩法目标见 [design.md](design.md)，实现到哪一步见 [progress.md](progress.md)。
 
 ## 技术栈
 
 | 项 | 选择 | 理由 |
 |----|------|------|
 | 语言 | TypeScript（strict） | 类型检查是最便宜的回归验证；类型即接口文档 |
-| 渲染 | Three.js（WebGLRenderer） | 成熟稳定，生态与资料充足 |
-| 构建 | Vite | 开发服务器快；配合 `vite-plugin-singlefile` 产物是单个 HTML，双击即玩 |
-| 单元测试 | Vitest | 直接运行 TypeScript，与 Vite 共享配置思路 |
-| 端到端冒烟 | playwright-core 驱动本机 Chrome | 不下载浏览器；产出截图与错误日志 |
-| 物理/AI/音频 | 自行实现 | 街机式手感、确定性与零素材比通用引擎更合适 |
+| 渲染 | Three.js 的 WebGLRenderer | 成熟稳定，生态与资料充足 |
+| 构建 | Vite + `vite-plugin-singlefile` | 开发服务器快；产物是单个 HTML，双击即玩 |
+| 单元测试 | Vitest | 直接运行 TypeScript，不需要浏览器 |
+| 端到端冒烟 | `playwright-core` 驱动本机的 Chrome / Edge | 不下载浏览器；能截图、收集控制台错误 |
+| 物理、AI、音频 | 自行实现 | 街机式手感、确定性与零素材比通用引擎更合适 |
 
-没有任何二进制素材：贴图用 Canvas 程序化绘制，几何体用代码拼装，音效与音乐用 Web Audio 合成。
+没有任何二进制素材：贴图用 Canvas 2D 程序化绘制（`src/render/textures.ts`），几何体用代码拼装（`GeoBatch`），音效用 Web Audio 合成。
 
 ## 方案比较
 
-- **原生引擎（Unity / Unreal / Godot）**：画面上限最高，但需要安装编辑器与导出模板，仓库体积大，且无法在本会话内自动化验证。放弃。
+- **原生引擎（Unity / Unreal / Godot）**：画面上限最高，但需要安装编辑器与导出模板，仓库体积大，迭代一圈的周期长。放弃。
 - **Three.js + 通用物理引擎（Rapier / cannon-es）**：刚体稳定，但 GTA 式街机驾驶手感仍要自己写车辆模型，WASM 资源与单文件构建互相别扭。放弃。
 - **Three.js + 自写街机物理与 AI（采用）**：物理模型简单可控，所有逻辑模块不依赖 WebGL，可以在 Node 中做单元测试；渲染完全按合批需求设计，适合核显。
 
@@ -25,90 +25,125 @@
 
 ```
 src/
-  main.ts            入口：创建 Game 并启动主循环
-  core/              与玩法无关的基础设施：数学、随机数、事件、输入、设置、存档结构、i18n
-  world/             城市数据：常量、路网、人行道网络、城市生成器、地面查询、静态碰撞
-  render/            Three.js 侧：渲染器、天空、贴图、城市静态网格、实例化载具与角色、特效、摄像机
-  entities/          仿真实体：角色骨架姿态、载具物理
-  systems/           玩法系统：玩家、载具、交通、行人、战斗、通缉、警察、任务、拾取、昼夜、音频
-  ui/                DOM 与 Canvas 界面：HUD、雷达、全图、菜单
-  audio/             Web Audio 合成：音效、引擎声、电台音乐
-  data/              数值与内容：车型、武器、任务脚本、对白、名称表
-tests/               Vitest 单元测试
-tools/               冒烟测试脚本与截图输出
-docs/                设计与架构文档
+  main.ts          入口：创建 Game；地址带 ?debug 时安装调试接口
+  Game.ts          总装：拥有各系统与视图，驱动主循环，管理游戏状态
+  World.ts         运行时世界：角色与载具的容器，移动与碰撞、伤害与犯罪归属、爆炸、落水、拾取物、特效事件
+  save.ts          localStorage 里的存档与设置
+  debug.ts         调试接口 window.__neonbay
+  styles.css       画布与界面容器的全局样式
+  core/            math（角度、与帧率无关的指数平滑）、Rng（带种子的随机数）、Emitter（事件总线）、Input（键鼠与指针锁定）
+  world/           城市数据：constants、layout、RoadNetwork、PedGraph、ground、Collision、types、Build、CityGenerator、
+                   blocks、buildings、landmarks、specials、streets、palettes
+  entities/        Actor（角色状态与绕障）、Vehicle（街机式车辆物理、载具间碰撞）
+  systems/         PlayerSystem、TrafficSystem（车流、停放车辆、行人、帮派成员）、PoliceSystem（通缉与警察）、
+                   MissionSystem、Activities（武器店、喷漆店、安全屋）、DayNight
+  render/          Renderer、Bloom、CityView、ShapeView、GroundView、PropView、VehicleView、CharacterView、
+                   CameraRig、Effects、Sky、Water、materials、textures、GeoBatch
+  ui/              HUD：DOM 的文字与菜单，Canvas 2D 的雷达与全图
+  audio/           AudioSystem：Web Audio 合成
+  data/            gameplay（车型、武器、着装配色的数值表）、signs（招牌文字表）
+tests/             Vitest 单元测试
+tools/             smoke.mjs（冒烟测试）、scenarios.js（在页面里运行的场景库）、fakePointerLock.js
+docs/              设计、架构与进度
 ```
 
-依赖方向：`systems` 与 `entities` 只依赖 `core`、`world`、`data` 以及 three 的数学类，不碰 DOM 与 WebGL；`render`、`ui`、`audio` 只读取仿真状态，不反向修改玩法。这样仿真层可以在 Node 里脱离渲染运行和测试。
+依赖方向：`world` 不依赖 three；`entities` 与 `systems` 只用到 three 的数学类与颜色，不碰 DOM 与 WebGL，所以能在 Node 里做单元测试。`render`、`ui`、`audio` 只读取仿真状态、消费世界产出的特效事件（`World.fx`），不反向修改玩法。
 
 ## 关键约定
 
 - 单位是米、米/秒；Y 轴向上；北为 −Z，东为 +X。
 - 朝向角 `yaw`：前方向量 `(−sin yaw, 0, −cos yaw)`，右方向量 `(cos yaw, 0, −sin yaw)`。模型正面朝向自身局部 −Z，因此 `yaw` 可直接作为 `Object3D.rotation.y`。
-- 主循环使用可变步长，单帧上限 1/20 秒；所有平滑都写成与步长无关的指数形式 `1 − exp(−k·dt)`，保证不同刷新率下手感一致。
-- 所有程序化内容都来自带种子的随机数，同一 `seed` 生成同一座城市。
+- 主循环使用可变步长（`requestAnimationFrame`），单帧上限 1/20 秒；所有平滑都写成与步长无关的指数形式（`damp`、`dampAngle`，即 `1 − exp(−k·dt)`），保证不同刷新率下手感一致。
+- 所有程序化内容都来自带种子的随机数（`Rng`），同一个 `seed` 生成同一座城市。这是存档与测试能够成立的前提。
+- 几何基准点：`Build` 里的形状以 `(x, y, z)` 为基准点，`y` 是底面高度；楼体（`BuildingBox`）的 `(x, z)` 是底面中心；`PRIM` 里的单位图元底面在 `y = 0`，x、z 在 ±0.5 之间。
 - 注释以中文为主、术语保留英文，只写代码本身表达不了的约束与理由。
 
 ## 城市数据
 
-`CityGenerator` 由 `seed` 确定性地生成 `CityData`：
+`generateCity(seed)` 确定性地生成 `CityData`：
 
-- 路网 `RoadNetwork`：节点在网格线交点，边是相邻节点间的路段（街道或大桥）。珊瑚湾内、公园与港区堆场内部的节点被移除，从而自然形成 T 字路口与超级街区。
-- 车道：每条有向路段有两条车道（距中心线 1.75 m 与 5.25 m）。AI 车辆沿「车道折线 + 圆角」前进，圆角点由公式 `V = N + o·(right(dIn) + right(dOut))` 给出。
-- 人行道网络 `PedGraph`：节点是每个街区人行道中线矩形的四个角，边是沿街区的一侧与跨路的斑马线。
-- 街区、建筑、道具、地标、特殊地点（安全屋、医院、警局、商店、任务点）。
-- 地面查询：`groundHeight(x, z)` 与 `surfaceAt(x, z)` 由布局解析计算（车行道 0、人行道与街区 0.15、桥面最高 3 m、坡道线性抬升、水域为落水）。
-- 静态碰撞 `Collision`：轴对齐包围盒（AABB）列表 + 均匀网格 broad-phase，提供圆形推出、射线求交与矩形重叠查询。
+- **路网 `RoadNetwork`**：节点是路口，边是路段（街道或大桥）。珊瑚湾内、公园与港区堆场内部的节点被移除，从而自然形成 T 字路口与超级街区。提供信号灯相位、吸附到最近道路（`snapToRoad`）与 A* 寻路。
+- **车道**：每条有向路段有两条车道，离道路中心线 1.75 m 与 5.25 m；靠右行驶。AI 车辆沿「车道折线 + 路口处的二次贝塞尔圆角」前进。
+- **人行道网络 `PedGraph`**：节点是路口四个角上的人行道中线交点，边是沿街区一侧的人行道（`side`）、跨路的斑马线（`cross`）与公园小径、栈桥等附加路径（`path`）。斑马线只在被穿过的那条车流停下时才放行（`canWalk`）。
+- **街区**：`layout.ts` 的 `blockKindOf` 决定每个街区是哪种类型（`BlockKind`），`blocks.ts` 的 `buildBlock` 按类型分派给各个建造函数，`buildings.ts` 提供与街区类型无关的通用构件；`specials.ts` 负责有固定用途的街区（市政厅、银行、医院、警局、安全屋、修车厂、商店、俱乐部、仓库、帮派地盘）。`landmarks.ts` 建造公园、港区堆场、跨湾大桥、栈桥、沙滩、游艇码头、灯塔、货轮与龙门吊等大型场景，`streets.ts` 沿道路布置路灯、行道树、消防栓等设施与信号灯头。
+- **地面查询**：`groundHeight(x, z)` 与 `surfaceAt(x, z)` 由布局解析计算（`ground.ts`），不做查找表：车行道 0，人行道与街区 0.15，桥面沿引桥坡道升高，特技坡道线性抬升，水面返回 `NaN`。
+- **静态碰撞 `CollisionWorld`**：轴对齐包围盒（AABB）列表 + 均匀网格 broad-phase，带 `building` / `wall` / `railing` / `prop` 标签；提供圆形推出、矩形重叠与射线求交。载具等有朝向的物体用自己的 OBB 对这些盒子做分离轴测试。
 
 ## 渲染与性能策略
 
-目标硬件是 Intel UHD 级核显。预算：draw call 200 以内，三角形 150 万以内，光源数量固定。
+目标硬件是 Intel UHD 级核显。实测一帧约 100 个 draw call、不到 40 万个三角形，显卡与主线程各约 10 ms（数字与测试方法见 [progress.md](progress.md)）。
 
-- **静态城市**：按材质合并成少量大网格（`BufferGeometryUtils.mergeGeometries`），颜色写入顶点色。建筑立面用 `onBeforeCompile` 注入着色器，按盒子的局部坐标计算窗格，窗灯由统一的夜间系数控制。
-- **动态载具**：每种车型三个 `InstancedMesh`（车身、玻璃、车灯），车漆通过实例属性传入；全部车轮合为一个 `InstancedMesh`。
-- **角色**：所有人物共用一个单位盒体的 `InstancedMesh`，身体各部件是带层级变换的实例；姿态由 `CharacterRig` 逐帧计算。
-- **道具**：树木、路灯、信号灯等按类型实例化。
-- **光源**：1 个方向光（带阴影，跟随玩家）、1 个半球光、3 个聚光灯（玩家车灯 ×2、直升机探照灯）、1 个点光源（闪光）。运行中只改强度不增删，避免着色器重编译。
-- **夜间照明**：路灯光斑与 AI 车辆车灯用贴地加贴片（additive decal）伪造，只有玩家车辆使用真实聚光灯。
-- **画质档位**：像素比上限、阴影贴图尺寸、bloom 开关、车流/行人密度、可视距离。自动模式下按实测帧时间在 0.6–1.5 倍设备像素比之间调整渲染分辨率。
-- 每种材质的着色器开销：哑光表面用 `MeshLambertMaterial`，车身与玻璃用 `MeshPhongMaterial`，天空、水面、粒子用轻量自定义着色器。
+调优的原则来自实测：这台核显上主线程每个 draw call 约 50 µs，每 100 万个三角形显卡约 8 ms。减少 draw call 的收益远大于减少三角形，所以合批优先，其次才是剔除和降低几何量。
+
+- **几何合批 `GeoBatch`**：把大量小图元（`PRIM` 里的单位盒子、圆柱、二十面体球等）各自变换、着色后合并成一个大 `BufferGeometry`，颜色写进顶点色。静态城市全靠它压成十几个 draw call。
+- **建筑立面**（`ShapeView.buildBuildings`）：全城楼体合成一个网格。材质 `createFacadeMaterial` 用 `onBeforeCompile` 往 `MeshLambertMaterial` 里注入着色器，按楼体在自身盒子里的局部坐标算窗格，窗灯亮度由共享的 `uNight` 控制。
+- **其余静态形状**（`ShapeView.buildShapes`）：按材质合并；某种材质的三角形超过 3 万个时再按 324 m（4 × 4 个街区）的格子分块，视锥外或阴影贴图覆盖不到的块可以整块不画。块不能再小：每多一个 draw call，主线程就多花约 50 µs，远大于省下的那点三角形。
+- **地面**（`GroundView`）：道路、路口、人行道、路缘、桥面、沙滩合并成不到十个网格；贴图坐标取自世界坐标，相邻面片的贴图自然连续。
+- **道具**（`PropView`）：路灯、树、棕榈、消防栓、垃圾桶、邮筒、护柱、遮阳伞各占一两个 `InstancedMesh`。实例不是全画：每帧按镜头位置筛选，只把要画的实例紧凑地写进实例缓冲，靠实例数量控制实际画多少。高大的道具（树、棕榈、路灯）分两层：近处一圈（160 m）用精细模型并投影，远处（至 400–440 m）换成低模、不投影，且只保留镜头前方的；小件东西只在 110–200 m 内画一层。路灯的发光灯头（650 m 内）与地面光斑（170 m 内）是与灯杆一一对应的两组实例。
+- **载具**（`VehicleView`）：每种车型两个 `InstancedMesh`——不透明部分合在一个网格里，半透明玻璃单独一个；模型由 `buildModel` 用 `GeoBatch` 拼出。车漆经顶点属性 `aPaint` × 每个实例的颜色传入；车灯、刹车灯、警灯的亮灭由每个实例的 `aLights` 与每个顶点的 `aLamp` 在着色器里决定。全部车轮合为一个实例网格；夜里车灯在路面上铺一圈加贴的光斑。每种车型的实例容量见 `CAPACITY`，超出的车不会被绘制。
+- **角色**（`CharacterView`）：所有角色共用一个单位盒子的 `InstancedMesh`，身体的 11 个关节与手持武器各占一个实例。步态、逃跑、举枪、坐姿、倒地由状态与动画相位逐帧在 CPU 上算出（程序化骨骼动画），不依赖动画资源。
+- **光源**：数量在运行期间固定——1 个主方向光（带阴影，跟随玩家，白天是太阳、夜里是月亮）、1 个半球光、2 个聚光灯（玩家车灯）、1 个聚光灯（预留给直升机探照灯）、1 个点光源（枪口火光与爆炸的闪光）。运行中只改强度不增删，着色器不会因为光源变化而重新编译。
+- **后期处理**（`Renderer` + `Bloom`）：`EffectComposer` 上三个 pass。`RenderPass` 把场景画进 HalfFloat 缓冲区 → `BloomPass` 只用 1/4 与 1/8 两级分辨率（共 6 个小尺寸通道）提出高光并模糊 → `BloomOutputPass` 把两级辉光叠加进线性画面，然后做 tone mapping 与 sRGB 转换，可选 FXAA。场景材质画进缓冲区时不做 tone mapping，这些都在最后一步完成。
+- **画质档位**（`QUALITY_PRESETS`）：低（不出 bloom，直接画到画布，阴影贴图 1024）、中（bloom + FXAA，阴影 2048，自适应分辨率）、高（bloom + 4× MSAA，阴影 4096）。`Game` 目前固定用中档。
+- **自适应分辨率**：按实测帧时间升降渲染分辨率，下限是 0.6 倍像素比。只统计游玩中的帧——菜单打开着、标签页在后台时的帧说明不了游戏画不画得动。每 2.5 秒检查一次：跑满刷新率的帧占八成以上就升 0.1；慢帧比快帧还多才降 0.1。只看平均帧时间不行：60 Hz 屏幕上显卡再快，帧时间也降不到 16.7 ms 以下，降过的分辨率就永远升不回来。刚升上去又画不动会记住这个上界，半分钟内不再往上试。
+- **着色器预编译**：Three.js 的着色器程序到第一次使用时才真正等显卡驱动编译完，所以场景组装完成后 `Renderer.precompile()` 把所有材质（包括只在夜里才出现的对象）的程序提前编译并逐个等它编完，把等待留在加载阶段。着色器程序按「画到哪里」分成不同的版本，所以预编译时要先绑上后期处理链的缓冲区；切换画质档位同样需要重新编译全部程序。
+- **夜间照明**：路灯光斑与 AI 车辆的车灯是贴地的加贴面片（additive decal），窗灯、霓虹、车灯的亮度由共享的 `uNight` 控制；只有玩家车辆的车灯是真实的聚光灯。
+- **材质开销**：哑光表面用 `MeshLambertMaterial`，车窗玻璃用 `MeshPhongMaterial`，招牌、灯头、光斑用 `MeshBasicMaterial`，天空、海面、粒子、信号灯、载具车灯用轻量的自定义着色器。昼夜与天空颜色通过一组共享的 uniform（`NightUniforms`）进入各材质，`DayNight` 每帧只更新这一处。
 
 ## 仿真系统
 
-| 系统 | 职责 |
+| 模块 | 职责 |
 |------|------|
-| `PlayerSystem` | 步行控制、瞄准射击、上下车、武器与弹药、生命/护甲/金钱 |
-| `VehicleSystem` | 所有载具的物理推进与相互碰撞、损伤与爆炸、落水 |
-| `TrafficSystem` | 民用 AI 车辆的生成/回收、车道跟随、跟车、信号灯、恐慌 |
-| `PedSystem` | 行人生成/回收、游走、过街、逃跑、被撞飞 |
-| `CombatSystem` | hitscan 射线求交、伤害分配、弹道与命中特效 |
-| `WantedSystem` | 热度与星级、视线判定、逃脱与闪烁消星 |
-| `PoliceSystem` | 警力调度、警车寻路与追撞、步警、路障、直升机 |
-| `MissionSystem` | 任务脚本执行、目标阶段、计时、失败与重试、奖励与解锁 |
-| `ActivitySystem` | 包裹、坡道、暴走、出租车、商店、安全屋、拾取点 |
-| `DayNight` | 游戏时间与光照调色板插值 |
-| `SaveSystem` | localStorage 存档，带版本号与迁移 |
+| `World` | 仿真各方共用的上下文：角色与载具的增删、角色移动与碰撞、伤害与犯罪归属（`crime` 累积热度）、载具损毁与爆炸、落水、拾取物；每帧产出特效事件 `fx`，渲染与音频消费后清空 |
+| `PlayerSystem` | 步行、瞄准射击（`fireHitscan`）、近战、上下车与抢车、武器与弹药、金钱、统计 |
+| `TrafficSystem` | 民用车辆的生成与回收、车道跟随（`followLane`）、路口选择（`chooseNext`）、信号灯与跟车；路边停放的车；行人与帮派成员的游走、过街、逃跑 |
+| `PoliceSystem` | 热度与星级、出动的警车与步警（`RESPONSE`）、警车寻路与追撞、步战与逮捕、视线判定与消星 |
+| `MissionSystem` | 用生成器协程写成的线性任务链（`createMissions`）：目标阶段、计时、失败与重试、对白、奖励 |
+| `Activities` | 武器店、喷漆店、安全屋的界面与交互 |
+| `DayNight` | 推进游戏时间，把按时刻关键帧插值出的调色板分发给天空、海面、灯光、雾与材质 |
+| `Vehicle` / `Actor` | 街机式车辆物理（`stepVehicle`）与载具间碰撞（`collideVehicles`）；角色的状态、外观与绕障（`steerPastObstacle`） |
+| `AudioSystem` | 一次性音效与持续发声体（引擎、轮胎打滑、警笛），全部用 Web Audio 合成 |
+
+玩法系统之间不直接互相调用，只通过 `World` 与几个回调（`onCrime`、`onWasted`、`onBusted`、`onKill`、`onPickup`）交互，由 `Game` 接起来。
+
+游戏状态（`Game.mode`）：标题 → 游玩 ⇄ 暂停 / 地图 / 帮助 / 商店；游玩中被浪费或被捕进入慢动作，片刻后淡出到黑场并重生。标题画面下街道照常运转，镜头环绕市中心。
 
 ## 界面
 
-文字与菜单用 DOM + CSS（文字清晰、布局简单）；雷达与全图用 Canvas 2D，底图在城市生成时一次性绘制到离屏画布，每帧只做旋转裁剪与标记绘制。
+文字与菜单用 DOM + CSS（`src/ui/HUD.ts` 里是一段写死的 HTML 与 CSS）；雷达与全图用 Canvas 2D。全城底图在 `HUD.buildMap` 里一次性画到离屏画布，每帧只做旋转裁剪与标记绘制。新局从黑场淡入：`HUD.cutToBlack()` 直接切到黑场，隔两帧再 `fade(0)`，把开局头一两帧的卡顿藏在黑场后面。
 
 ## 测试
 
-- `npm run typecheck`：TypeScript 全量类型检查。
-- `npm test`：Vitest 单元测试，覆盖城市生成（确定性、边界、连通性）、路网与人行道网络、碰撞查询、车辆物理、通缉逻辑、任务流程、存档往返、i18n 键完整性。
-- `npm run smoke`：启动开发服务器并用本机 Chrome 跑端到端冒烟：加载、开始游戏、步行、上车驾驶、射击、通缉、任务，收集控制台错误并输出截图到 `tools/screenshots/`。
-- `npm run smoke:dist`：对单文件构建产物执行同样的冒烟，验证交付物本身。
+| 命令 | 做什么 |
+|------|--------|
+| `npm run typecheck` | TypeScript 全量类型检查 |
+| `npm test` | Vitest 单元测试：城市生成（确定性、内容量、建筑不压路、地点可达）、地面高度、数学工具、随机数、静态碰撞、路网（连通性、A*、信号灯）、人行道网络 |
+| `npm run smoke` | 在开发服务器上跑端到端冒烟 |
+| `npm run smoke:dist` | 对 `dist/index.html` 跑冒烟（经本地 HTTP 服务打开） |
+| `npm run smoke:file` | 对 `dist/index.html` 跑冒烟（`file://` 直接打开，等同于双击文件） |
 
-调试接口：URL 带 `?debug` 时暴露 `window.__neonbay`，可传送、生成载具、设置通缉与时间、读取状态，供冒烟脚本使用。
+`tools/smoke.mjs` 用 `playwright-core` 驱动本机 Chrome（没有就用 Edge）打开页面，执行 `tools/scenarios.js` 里的 12 个场景（开局、步行、射击、警察、任务链、重生、武器店与喷漆店与安全屋、菜单与存读档、抢车、载具损毁、街道、仿真耗时），再用真实的动画帧实测四组画面的帧率。任何一条断言失败、页面抛出未捕获异常、`console.error` 或 HTTP ≥ 400 都以退出码 1 结束。
+
+常用参数：`--headed`（显示窗口，并要求实测帧率不低于 28）、`--shots`（截图到 `smoke-out/`）、`--only <场景> --repeat N`（反复跑一个场景，用来追偶发失败）。
+
+写脚本与排查时要注意：
+
+- **不要在冒烟测试运行时修改源码**：开发服务器会热更新，测到的是半截代码。
+- **自动化必须注入 `tools/fakePointerLock.js`**（`context.addInitScript(fakePointerLock)`）：开新游戏会申请指针锁定 (pointer lock)，Windows 上的无头 Chrome 用真锁定时会把桌面上真实的鼠标限制在页面矩形里。
+- **开局的黑场**只随真实的动画帧淡出，`run()`、`step()` 推不动它。冒烟脚本注入了 `#fade { transition: none }`，黑场在下一帧直接消失；自己写脚本截图时要么照做，要么等两帧以上。
+- 无头窗口里 `requestAnimationFrame` 的帧率受合成器调度影响，只作参考；有头窗口在被别的窗口遮挡时同样会被节流。
+- 调试接口的完整用法见 [progress.md](progress.md) 的「调试方法」。
 
 ## 扩展方法
 
-- 新车型：在 `data/vehicles.ts` 增加规格，在车型建模函数中增加外观。
-- 新任务：在 `data/missions.ts` 增加一条脚本（目标阶段序列 + 对白），任务系统按数据驱动执行。
-- 新街区类型：在 `CityGenerator` 中增加一种街区布局函数，并在贴图与道具表中登记。
-- 新电台：在 `audio/` 中增加一组音色与乐句模式。
+- **新车型**：`src/data/gameplay.ts` 的 `VehicleType`、`VEHICLES` 里加规格，`TRAFFIC_MIX` 里加出现比例；`VehicleView.ts` 的 `buildModel` 里加外观，`CAPACITY` 里加实例容量。
+- **新武器**：`src/data/gameplay.ts` 的 `WeaponId`、`WEAPONS`；`CharacterView.ts` 的 `GUN_SIZE` 里加手持模型的尺寸。
+- **新任务**：`MissionSystem.ts` 的 `createMissions` 里加一段生成器协程，等待「到达、上车、送到、消灭、摆脱通缉」等条件成立。
+- **新街区类型**：`world/types.ts` 的 `BlockKind` → `layout.ts` 的 `KIND_OF_DISTRICT` 与 `blockKindOf` → `blocks.ts` 的 `buildBlock` 里加分派与建造函数（通用构件在 `buildings.ts`）。有固定用途的地点在 `specials.ts`。
+- **新道具**：`world/types.ts` 的 `PropType` → `streets.ts` 或 `landmarks.ts` 里生成 → `PropView.ts` 的 `MODEL`（模型）与 `RANGE`（可见范围）。
+- **新招牌文字**：`src/data/signs.ts`。下标就是身份，只追加、不插入。
+- **调数值**：车辆与武器的手感在 `src/data/gameplay.ts`；街上的车流与行人数在 `TrafficSystem.ts` 顶部的常量；警力配置在 `PoliceSystem.ts` 的 `RESPONSE`；画质在 `Renderer.ts` 的 `QUALITY_PRESETS`；音频音量在 `AudioSystem.ts`。
 
 ## 构建
 
-`npm install && npm run dev` 启动开发服务器；`npm run build` 产出单文件 `dist/index.html`，无需服务器即可打开（存档依赖 localStorage，`file://` 下 Chrome/Edge 可正常使用）。
+`npm install && npm run dev` 启动开发服务器；`npm run build` 先做类型检查再产出单文件 `dist/index.html`（约 810 kB，gzip 后约 230 kB），不需要服务器，双击即可打开。存档依赖 localStorage，`file://` 下 Chrome / Edge 可以正常使用，由 `npm run smoke:file` 验证。

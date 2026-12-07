@@ -11,14 +11,14 @@ import { Sky } from '@/render/Sky';
 import { createTextures } from '@/render/textures';
 import { VehicleView } from '@/render/VehicleView';
 import { Water } from '@/render/Water';
-import { hasSave, loadSave, type Settings, loadSettings, writeSave } from '@/save';
+import { hasSave, loadSave, type Settings, loadSettings, writeSave, writeSettings } from '@/save';
 import { Activities } from '@/systems/Activities';
 import { DayNight } from '@/systems/DayNight';
 import { createMissions, type DialogLine, type MissionDef, MissionSystem } from '@/systems/MissionSystem';
 import { PlayerSystem } from '@/systems/PlayerSystem';
 import { PoliceSystem } from '@/systems/PoliceSystem';
 import { TrafficSystem } from '@/systems/TrafficSystem';
-import type { Blip } from '@/ui/HUD';
+import type { Blip, RoutePoint } from '@/ui/HUD';
 import { HUD } from '@/ui/HUD';
 import { DEFAULT_SEED, generateCity } from '@/world/CityGenerator';
 import { gridX, gridZ } from '@/world/constants';
@@ -27,10 +27,10 @@ import { World } from '@/World';
 
 /**
  * 游戏的总装：拥有城市、世界、各系统与视图，驱动主循环，并管理游戏状态。
- * 状态之间：标题 → 游玩 ⇄ 暂停 / 地图 / 商店 / 帮助；游玩中被浪费或被捕进入慢动作后重生。
+ * 状态之间：标题 → 游玩 ⇄ 暂停 / 地图 / 商店 / 帮助；标题与暂停菜单都能进设置；游玩中被浪费或被捕进入慢动作后重生。
  */
 
-type Mode = 'title' | 'playing' | 'paused' | 'map' | 'help' | 'shop' | 'wasted' | 'busted';
+type Mode = 'title' | 'playing' | 'paused' | 'map' | 'help' | 'shop' | 'settings' | 'wasted' | 'busted';
 
 const DISTRICT_NAMES: Record<string, string> = {
   maple: '枫林区',
@@ -48,6 +48,23 @@ const DISTRICT_NAMES: Record<string, string> = {
 
 /** 车流与行人的密度倍率 */
 const DENSITY = 1;
+
+/** 在地图上离已有的路径点这么近再点一次，是取消而不是换一个位置 */
+const WAYPOINT_CANCEL = 25;
+/** 走到离路径点这么近就算到了，路径点自动清除 */
+const WAYPOINT_ARRIVE = 12;
+/** 玩家离开算路线时所在的位置这么远之后重算路线，不然路线的起点一直停在原地 */
+const ROUTE_REFRESH = 25;
+/** 不在路上时，与最近路口相连的路口要多省出这么长的路，才被选作路线的端点 */
+const ROAD_ENDPOINT_PENALTY = 30;
+/**
+ * a → b → c 在 b 处往回折返：b 到 c 的方向与 a 到 b 的方向夹角大于 120°。
+ * 只认明显的折返：玩家不在道路中线上时，正常的直角转弯两个方向也会略成钝角
+ */
+function turnsBack(ax: number, az: number, bx: number, bz: number, cx: number, cz: number): boolean {
+  const dot = (bx - ax) * (cx - bx) + (bz - az) * (cz - bz);
+  return dot < -0.5 * Math.hypot(bx - ax, bz - az) * Math.hypot(cx - bx, cz - bz);
+}
 
 export class Game {
   readonly renderer: Renderer;
@@ -92,10 +109,18 @@ export class Game {
   private lastStars = 0;
   private flash = 0;
   private helpReturn: Mode = 'title';
+  /** 设置界面是从哪个画面打开的：关闭时回到那里 */
+  private settingsReturn: 'title' | 'paused' = 'title';
   /** 游戏自己申请了解除指针锁定、对应的事件还没到：事件到了也不当作玩家按 Esc 掉了锁定 */
   private unlockRequested = false;
   private readonly markers: Marker[] = [];
   private readonly blips: Blip[] = [];
+  /** 地图上设的路径点（世界坐标）；没有路径点时为 null */
+  waypoint: { x: number; z: number } | null = null;
+  /** 从玩家到路径点的路线（世界坐标的折线），沿路网算出来；没有路径点时是空的 */
+  readonly route: RoutePoint[] = [];
+  private routeOriginX = 0;
+  private routeOriginZ = 0;
 
   constructor(canvas: HTMLCanvasElement, root: HTMLElement) {
     this.renderer = new Renderer(canvas);
@@ -105,6 +130,7 @@ export class Game {
     this.vehicleView = new VehicleView(Object.values(VEHICLES), this.night, textures.glow);
     this.effects = new Effects(textures.glow);
     this.renderer.scene.add(this.sky.mesh, this.water.mesh, this.cityView.group, this.characters.mesh, this.vehicleView.group, this.effects.group);
+    this.renderer.precompile();
     this.player.attach(this.world);
     this.police = new PoliceSystem(this.world);
     this.traffic = new TrafficSystem(this.world);
@@ -128,6 +154,7 @@ export class Game {
     canvas.addEventListener('mousedown', this.onCanvasDown);
     window.addEventListener('keydown', this.onMenuKey);
     window.addEventListener('resize', this.onResize);
+    this.audio.prepare();
     this.enterTitle();
   }
 
@@ -155,6 +182,14 @@ export class Game {
       this.save();
       hud.notify('已存档：生命回满，时间前进了 6 小时');
     };
+    const side = activities.side;
+    side.onNotify = (text, kind) => hud.notify(text, kind);
+    side.onComplete = (title, bonus) => {
+      hud.showBig(title, `奖金 $${bonus}`, '#ffd23f', 3);
+      this.audio.tone(660, 0.12, 0.14);
+    };
+    // 做过的暴走挑战与坡道只记在内存里，有变化就存一次档，关掉浏览器也不会丢
+    side.onProgress = () => this.save();
     hud.bind({
       new: () => this.newGame(),
       continue: () => this.continueGame(),
@@ -162,13 +197,24 @@ export class Game {
       resume: () => this.resume(),
       map: () => this.openMap(),
       quit: () => this.enterTitle(),
+      settings: () => this.toggleSettings(),
     });
+    hud.bindSettings((key, value) => this.setSetting(key, value));
+    hud.bindMap((x, z) => this.setWaypoint(x, z), () => this.setWaypoint(null));
   }
 
   private applySettings(): void {
     this.player.camera.sensitivity = this.settings.sensitivity;
     this.player.camera.invertY = this.settings.invertY;
     this.audio.setVolumes(this.settings.volumeMaster, this.settings.volumeSfx, this.settings.volumeMusic);
+  }
+
+  /** 设置界面上的改动：立刻生效，并存进 localStorage */
+  private setSetting(key: keyof Settings, value: number | boolean): void {
+    // 取值范围由界面上的滑杆与开关限定，这里不再校验
+    Object.assign(this.settings, { [key]: value });
+    this.applySettings();
+    writeSettings(this.settings);
   }
 
   // ---------------------------------------------------------------- 状态切换
@@ -204,10 +250,12 @@ export class Game {
     this.hud.showTitle(true, hasSave());
     this.hud.showPause(false);
     this.hud.showHelp(false);
+    this.hud.showSettings(false);
     this.hud.showMap(false);
     this.hud.letterbox(false);
     this.hud.setSubtitle('', '');
-    this.activities.closeShop();
+    this.setWaypoint(null);
+    this.activities.reset();
     this.releaseLock();
     this.dayNight.setHour(18.2);
   }
@@ -225,12 +273,17 @@ export class Game {
     this.lastStars = 0;
     this.lastDistrict = '';
     this.missions.reset();
+    this.activities.reset();
+    this.setWaypoint(null);
     this.hud.clearTransient();
     this.hud.showTitle(false);
     this.hud.showHelp(false);
     this.timeScale = 1;
     this.faded = false;
-    this.hud.fade(0);
+    // 新局从黑场淡入：头一两帧要第一次画出 HUD、把车辆与行人的数据传给显卡，会卡一下，放在黑场后面看不出来。
+    // 淡入要隔两帧再开始：动画帧回调先于样式计算执行，下一帧里就改回透明的话，浏览器看不到中间的黑场
+    this.hud.cutToBlack();
+    requestAnimationFrame(() => requestAnimationFrame(() => this.hud.fade(0)));
     this.setMode('playing');
     void this.input.requestLock();
   }
@@ -250,6 +303,8 @@ export class Game {
     ps.collectedPackages.clear();
     Object.assign(ps.stats, { kills: 0, copKills: 0, carsJacked: 0, missionsPassed: 0, packages: 0, wasted: 0, busted: 0 });
     this.missions.completed.clear();
+    this.activities.side.rampageDone.clear();
+    this.activities.side.stuntDone.clear();
     this.dayNight.setHour(15);
     this.begin();
     this.hud.notify('WASD 移动，鼠标转视角，Shift 冲刺');
@@ -275,6 +330,9 @@ export class Game {
     this.begin();
     // begin 会重建全部拾取物，找回来的包裹要在这之后再去掉
     for (const pickup of this.world.pickups) if (data.packages.includes(pickup.id)) pickup.active = false;
+    const side = this.activities.side;
+    for (const index of data.rampages ?? []) side.rampageDone.add(index);
+    for (const id of data.stunts ?? []) side.stuntDone.add(id);
   }
 
   pause(): void {
@@ -316,6 +374,124 @@ export class Game {
     this.hud.showMap(false);
     this.setMode('playing');
     void this.input.requestLock();
+  }
+
+  /** 标题画面与暂停菜单的「设置」、设置界面的「返回」都走这里：开着就关，没开就开 */
+  private toggleSettings(): void {
+    if (this.mode === 'settings') {
+      this.hud.showSettings(false);
+      if (this.settingsReturn === 'paused') {
+        this.setMode('paused');
+        this.hud.showPause(true);
+      } else this.setMode('title');
+      return;
+    }
+    if (this.mode !== 'title' && this.mode !== 'paused') return;
+    this.settingsReturn = this.mode === 'paused' ? 'paused' : 'title';
+    // 两个面板都居中：暂停面板收起来，标题画面只留渐变背景（标志与菜单由 HUD 藏起来），不然会从设置面板后面露出来
+    if (this.mode === 'paused') this.hud.showPause(false);
+    this.setMode('settings');
+    this.hud.showSettings(true, this.settings);
+  }
+
+  // ---------------------------------------------------------------- 路径点
+
+  /** 玩家（在车里时是车）所在的平面位置 */
+  private playerPosition(): [number, number] {
+    const vehicle = this.player.vehicle;
+    const p = vehicle ? vehicle.pos : this.player.actor.pos;
+    return [p.x, p.z];
+  }
+
+  /** 在地图上设路径点；传 null 是清除。离原来的路径点很近再点一次，是取消 */
+  setWaypoint(x: number | null, z = 0): void {
+    const previous = this.waypoint;
+    const cancel = x !== null && previous !== null && Math.hypot(previous.x - x, previous.z - z) < WAYPOINT_CANCEL;
+    this.waypoint = x === null || cancel ? null : { x, z };
+    this.hud.setWaypoint(this.waypoint);
+    this.refreshRoute();
+  }
+
+  /** 走到路径点就清掉；离开算路线时的位置够远之后重算 */
+  private updateWaypoint(): void {
+    const waypoint = this.waypoint;
+    if (!waypoint) return;
+    const [px, pz] = this.playerPosition();
+    if (Math.hypot(waypoint.x - px, waypoint.z - pz) < WAYPOINT_ARRIVE) {
+      this.setWaypoint(null);
+      this.hud.notify('已到达路径点');
+    } else if (Math.hypot(px - this.routeOriginX, pz - this.routeOriginZ) > ROUTE_REFRESH) this.refreshRoute();
+  }
+
+  /**
+   * 从某个位置出发时值得当作路线端点的路口，每项是 [路口编号, 代价]。代价是这个位置到路口的直线距离，
+   * 不在路段上时还要加上 ROAD_ENDPOINT_PENALTY。
+   * 位置落在某条路段附近（横向偏离不超过 reach）时，只从这些路段的两头接出去：多算上别的路口的话，路线的第一段会斜着穿过街区的拐角。
+   * 哪条路段都不沾（街区里面、公园里）时，最近的路口和与它相连的路口都算，由调用方按总代价挑。
+   * reach 在路上的玩家很小，点在街区里的路径点可以大一些。
+   */
+  private roadCandidates(x: number, z: number, reach: number): [number, number][] {
+    const net = this.city.roadNetwork;
+    const near = net.nearestNode(x, z);
+    if (!near) return [];
+    const base = near.node;
+    const anywhere: [number, number][] = [[base.id, near.dist]];
+    const roadside: [number, number][] = [[base.id, near.dist]];
+    for (const edgeId of base.edges) {
+      const other = net.nodes[net.otherEnd(net.edges[edgeId], base.id)];
+      const ex = other.x - base.x;
+      const ez = other.z - base.z;
+      const length = Math.hypot(ex, ez);
+      const cost = Math.hypot(x - other.x, z - other.z);
+      // 离得最近的路口优先：与它相连的路口要多省出这么长的路，才值得让路线斜着越过它
+      anywhere.push([other.id, cost + ROAD_ENDPOINT_PENALTY]);
+      const along = ((x - base.x) * ex + (z - base.z) * ez) / length;
+      if (along < length * 0.05 || along > length * 0.95) continue;
+      if (Math.abs((x - base.x) * ez - (z - base.z) * ex) / length > reach) continue;
+      roadside.push([other.id, cost]);
+    }
+    return roadside.length > 1 ? roadside : anywhere;
+  }
+
+  /** 沿路网算一条从玩家到路径点的路线；两头不连通（比如隔着没有路的水面）就只画直线 */
+  private refreshRoute(): void {
+    const route = this.route;
+    route.length = 0;
+    const waypoint = this.waypoint;
+    if (!waypoint || !this.world.player) return;
+    const [px, pz] = this.playerPosition();
+    this.routeOriginX = px;
+    this.routeOriginZ = pz;
+    const net = this.city.roadNetwork;
+    const nodes = net.nodes;
+    let best: number[] | null = null;
+    let bestCost = Infinity;
+    for (const [from, fromCost] of this.roadCandidates(px, pz, 20)) {
+      for (const [to, toCost] of this.roadCandidates(waypoint.x, waypoint.z, 60)) {
+        const path = net.findPath(from, to);
+        if (!path) continue;
+        let cost = fromCost + toCost;
+        for (let i = 1; i < path.length; i++) cost += Math.hypot(nodes[path[i]].x - nodes[path[i - 1]].x, nodes[path[i]].z - nodes[path[i - 1]].z);
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = path;
+        }
+      }
+    }
+    // 路线两头各去掉一个往回拐的路口：那是落在玩家（或路径点）身后的端点，连过去会先往回走一段
+    if (best) {
+      const head = nodes[best[0]];
+      const afterHead = best.length > 1 ? nodes[best[1]] : waypoint;
+      if (turnsBack(px, pz, head.x, head.z, afterHead.x, afterHead.z)) best.shift();
+      if (best.length > 0) {
+        const tail = nodes[best[best.length - 1]];
+        const beforeTail = best.length > 1 ? nodes[best[best.length - 2]] : { x: px, z: pz };
+        if (turnsBack(beforeTail.x, beforeTail.z, tail.x, tail.z, waypoint.x, waypoint.z)) best.pop();
+      }
+      for (const id of best) route.push([nodes[id].x, nodes[id].z]);
+    }
+    route.unshift([px, pz]);
+    route.push([waypoint.x, waypoint.z]);
   }
 
   /** 被浪费或被捕：慢动作、大字提示，片刻后在医院或警察局外重生 */
@@ -361,6 +537,8 @@ export class Game {
     this.hud.setSubtitle('', '');
     this.hud.letterbox(false);
     this.dialogLines = null;
+    // 支线活动跟着这一局结束：被捕时人没有倒下，不在这里中止的话，暴走挑战会在警察局门口接着往下算
+    this.activities.side.reset();
     this.setMode('playing');
     // 死在哪儿的街道不用留着了：把新位置周围的车辆与行人一次填满
     this.traffic.refocus(a.pos.x, a.pos.z, Math.PI, DENSITY);
@@ -388,6 +566,8 @@ export class Game {
       packages: [...ps.collectedPackages],
       stats: structuredClone(ps.stats),
       hour: this.dayNight.hour,
+      rampages: [...this.activities.side.rampageDone],
+      stunts: [...this.activities.side.stuntDone],
     });
   }
 
@@ -467,6 +647,8 @@ export class Game {
       this.traffic.update(dt, player.pos.x, player.pos.z, this.player.camera.yaw, DENSITY);
       this.missions.update(dt);
       this.police.update(dt, this.player.camera.yaw, DENSITY);
+      this.activities.update(dt);
+      if (playing) this.updateWaypoint();
       if (playing && player.alive) {
         if (this.input.actionHit('pause')) this.pause();
         else if (this.input.actionHit('map')) this.openMap();
@@ -499,11 +681,12 @@ export class Game {
     this.updateDialog(real);
   }
 
-  /** 标记：任务目标、安全屋、武器店与喷漆店 */
+  /** 标记：任务目标、支线活动的目标、安全屋、武器店与喷漆店 */
   private collectMarkers(): Marker[] {
     const markers = this.markers;
     markers.length = 0;
     for (const marker of this.missions.markers) markers.push({ x: marker.x, y: NaN, z: marker.z, radius: marker.radius, color: marker.color });
+    for (const marker of this.activities.markers) markers.push({ x: marker.x, y: NaN, z: marker.z, radius: marker.radius, color: marker.color });
     const player = this.world.player;
     if (!player) return markers;
     for (const place of this.world.city.places) {
@@ -518,11 +701,12 @@ export class Game {
     return markers;
   }
 
-  /** 雷达上的点：任务目标、城市设施，以及通缉中的警察 */
+  /** 雷达上的点：任务目标、支线活动的目标、城市设施，以及通缉中的警察 */
   private collectBlips(): Blip[] {
     const blips = this.blips;
     blips.length = 0;
     for (const blip of this.missions.blips) blips.push({ x: blip.x, z: blip.z, color: blip.color, size: 1.3 });
+    for (const blip of this.activities.blips) blips.push({ x: blip.x, z: blip.z, color: blip.color, size: 1.3 });
     const player = this.world.player;
     if (!player) return blips;
     for (const place of this.world.city.places) {
@@ -545,7 +729,9 @@ export class Game {
   draw(real: number): void {
     const camera = this.renderer.camera;
     const nightAmount = this.dayNight.night;
-    if (this.mode === 'title') {
+    // 标题画面，以及从标题画面进的设置界面：镜头还在环绕市中心
+    const backdrop = this.mode === 'title' || (this.mode === 'settings' && !this.world.player);
+    if (backdrop) {
       const cx = gridX(5) + 40;
       const cz = gridZ(2) + 40;
       const radius = 250;
@@ -606,9 +792,9 @@ export class Game {
 
     // 声音：一次性音效、引擎、打滑、警笛
     const a = this.player.actor;
-    const viewYaw = this.mode === 'title' ? this.titleAngle : this.player.camera.yaw;
-    const lx = this.mode === 'title' ? camera.position.x : a.pos.x;
-    const lz = this.mode === 'title' ? camera.position.z : a.pos.z;
+    const viewYaw = backdrop ? this.titleAngle : this.player.camera.yaw;
+    const lx = backdrop ? camera.position.x : a.pos.x;
+    const lz = backdrop ? camera.position.z : a.pos.z;
     this.audio.process(this.world.fx, lx, lz, viewYaw);
     if (vehicle) {
       const speed = Math.abs(vehicle.speed);
@@ -647,7 +833,8 @@ export class Game {
     const fz = -Math.cos(camera.rotation.y) * Math.cos(camera.rotation.x);
     this.renderer.focus(camera.position.x + fx * 25, Math.max(0, camera.position.y * 0.5), camera.position.z + fz * 25, this.dayNight.keyDir);
     this.renderer.render();
-    this.renderer.tick(real);
+    // 自适应分辨率只看游玩中的帧，菜单开着的时候不调
+    this.renderer.tick(real, this.mode === 'playing' || this.mode === 'wasted' || this.mode === 'busted');
     this.world.endFrame();
     this.updateHud(real);
   }
@@ -664,8 +851,10 @@ export class Game {
     hud.setStars(this.police.stars, this.police.blinking);
     hud.setWeapon(spec.label, state.clip, ps.weapon === 'fist' ? -1 : state.reserve, ps.reloading > 0 ? 1 - ps.reloading / spec.reloadTime : -1);
     hud.setVitals(a.health, a.maxHealth, a.armor, real);
-    hud.setTimer(this.missions.timer);
-    hud.setObjective(this.missions.objective);
+    // 进行中的主线任务优先；没有任务在身时先显示支线活动的目标，再轮到「去哪里接任务」的提示
+    const mission = this.missions.active ? this.missions : null;
+    hud.setTimer(mission ? mission.timer : this.activities.timer);
+    hud.setObjective(mission ? mission.objective : this.activities.objective || this.missions.objective);
     hud.setPrompt(this.prompt());
     hud.setCrosshair(this.mode === 'playing' && !ps.vehicle && a.aiming);
     hud.setClock(this.dayNight.hour);
@@ -680,8 +869,8 @@ export class Game {
     const cam = ps.camera;
     const px = vehicle ? vehicle.pos.x : a.pos.x;
     const pz = vehicle ? vehicle.pos.z : a.pos.z;
-    if (this.mode === 'map') hud.drawMap(px, pz, cam.yaw, this.collectBlips());
-    else hud.drawRadar(px, pz, cam.yaw, vehicle ? 150 + Math.abs(vehicle.speed) * 1.3 : 100, this.collectBlips());
+    if (this.mode === 'map') hud.drawMap(px, pz, cam.yaw, this.collectBlips(), this.route);
+    else hud.drawRadar(px, pz, cam.yaw, vehicle ? 150 + Math.abs(vehicle.speed) * 1.3 : 100, this.collectBlips(), this.route);
   }
 
   /** 当前该显示的操作提示 */
@@ -719,6 +908,8 @@ export class Game {
     } else if (this.mode === 'shop' && code === 'Escape') {
       this.activities.closeShop();
       this.resume();
+    } else if (this.mode === 'settings' && code === 'Escape') {
+      this.toggleSettings();
     } else if (this.mode === 'help' && (code === 'Escape' || code === 'Slash')) {
       this.toggleHelp();
     } else if (this.mode === 'title' && code === 'Enter') {

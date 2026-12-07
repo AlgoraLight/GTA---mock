@@ -1,11 +1,13 @@
-import { angleDiff, clamp, dampAngle, yawFromDir } from '@/core/math';
+import { angleDiff, clamp, damp, dampAngle, yawFromDir } from '@/core/math';
 import { WEAPONS } from '@/data/gameplay';
 import { Actor, steerPastObstacle } from '@/entities/Actor';
 import { Vehicle } from '@/entities/Vehicle';
 import { aiShoot } from '@/systems/PlayerSystem';
 import { chooseNext, followLane, randomLook, type LaneResult } from '@/systems/TrafficSystem';
-import { COLS, ORIGIN_X, ORIGIN_Z, PITCH, ROWS } from '@/world/constants';
-import { DIR_YAW, RIGHT_X, RIGHT_Z } from '@/world/RoadNetwork';
+import { COLLISION_TAG, type StaticBox } from '@/world/Collision';
+import { COLS, HALF_CORRIDOR, HALF_ROAD, ORIGIN_X, ORIGIN_Z, PITCH, ROWS, WATER_LEVEL } from '@/world/constants';
+import { DIR_X, DIR_YAW, DIR_Z, RIGHT_X, RIGHT_Z } from '@/world/RoadNetwork';
+import type { ElevatedZone } from '@/world/types';
 import type { World } from '@/World';
 
 /**
@@ -13,11 +15,11 @@ import type { World } from '@/World';
  * 犯罪行为经 World.crime 汇成「热度」，按阈值换算成 1–5 星；星级决定出动的警车与步警数量。
  * 脱离所有警察的视线一段时间后星星开始闪烁并逐星消除，被再次看到则立刻停止。
  * 警车离得远时沿路网寻路逼近，看得见玩家时直接追撞；玩家步行时警车靠近后警察下车步战。
- * 一星时步警只会追上来逮捕，两星起开枪。
+ * 一星时步警只会追上来逮捕，两星起开枪。三星起在玩家前方设路障，四星起出动直升机，五星出动特警防暴车。
  */
 
 const THRESHOLDS = [0, 10, 60, 140, 240, 360] as const;
-/** 各星级出动的警力：[警车, 步警] */
+/** 各星级出动的警力：[警车, 步警]；特警防暴车与路障不计入 */
 const RESPONSE: readonly (readonly [number, number])[] = [
   [0, 0],
   [0, 2],
@@ -26,6 +28,90 @@ const RESPONSE: readonly (readonly [number, number])[] = [
   [4, 3],
   [5, 4],
 ];
+
+/** 路障设在玩家前方的这段距离里；两次设卡之间至少隔这么久；玩家离得比这远就撤掉 */
+const ROADBLOCK_AHEAD_MIN = 90;
+const ROADBLOCK_AHEAD_MAX = 120;
+const ROADBLOCK_COOLDOWN = 22;
+const ROADBLOCK_RANGE = 200;
+/** 路障的步警守在车后，玩家进到这个距离内才冲上来；再远一点的时候是站在原地开枪 */
+const ROADBLOCK_HOLD = 30;
+/** 特警防暴车：开到玩家这么近就减速下车；被打爆之后隔这么久再来一辆 */
+const SWAT_DEPLOY_RANGE = 45;
+const SWAT_COOLDOWN = 14;
+/** 直升机：悬停高度、水平速度上限、绕着玩家慢慢盘旋的半径与角速度 */
+const HELI_HEIGHT = 40;
+const HELI_SPEED = 30;
+const HELI_ORBIT_RADIUS = 6;
+const HELI_ORBIT_RATE = 0.45;
+
+/** 路障的落点 */
+export interface RoadblockPoint {
+  x: number;
+  z: number;
+  /** 玩家驶来的方向（0 东、1 西、2 南、3 北），与 DIR_YAW / RIGHT_X 的下标一致 */
+  d: number;
+}
+
+/**
+ * 给前方设路障找一段合适的路面：玩家 (x, z) 朝 yaw 方向行驶，在正前方 minAhead 到 maxAhead 之间的同一条直路上找，
+ * 由远及近。玩家不在路上、行驶方向与道路不平行、前方没有这么长的直路、落点在路口里或者高架桥面上时返回 false。
+ */
+export function findRoadblockPoint(
+  net: World['city']['roadNetwork'],
+  elevated: readonly ElevatedZone[],
+  x: number,
+  z: number,
+  yaw: number,
+  minAhead: number,
+  maxAhead: number,
+  out: RoadblockPoint,
+): boolean {
+  const road = { x: 0, z: 0, yaw: 0, axis: 'ns' as 'ns' | 'ew', dist: 0 };
+  if (!net.snapToRoad(x, z, road) || road.dist > HALF_ROAD + 1.5) return false;
+  const axis = road.axis;
+  const line = axis === 'ns' ? road.x : road.z;
+  const forwardX = -Math.sin(yaw);
+  const forwardZ = -Math.cos(yaw);
+  if ((axis === 'ns' ? Math.abs(forwardZ) : Math.abs(forwardX)) < 0.7) return false;
+  const d = axis === 'ns' ? (forwardZ > 0 ? 2 : 3) : forwardX > 0 ? 0 : 1;
+  for (let ahead = maxAhead; ahead >= minAhead; ahead -= 6) {
+    if (!net.snapToRoad(x + DIR_X[d] * ahead, z + DIR_Z[d] * ahead, road) || road.axis !== axis) continue;
+    // 必须还在玩家所在的这一条路上：路口被 T 掉或者到了城边时，吸附结果会变成横向的那条路
+    if ((axis === 'ns' ? road.x : road.z) !== line || road.dist > HALF_ROAD) continue;
+    const near = net.nearestNode(road.x, road.z);
+    if (near && near.dist < HALF_CORRIDOR + 4) continue;
+    let onBridge = false;
+    for (const zone of elevated) {
+      if (Math.abs(road.z - zone.z) < zone.halfWidth + 8 && road.x > zone.x0 - 8 && road.x < zone.x1 + 8) {
+        onBridge = true;
+        break;
+      }
+    }
+    if (onBridge) continue;
+    out.x = road.x;
+    out.z = road.z;
+    out.d = d;
+    return true;
+  }
+  return false;
+}
+
+/** 直升机：位置、姿态与探照灯的落点，渲染与声音每帧读取。没有直升机时 PoliceSystem.helicopter 为 null */
+export interface HelicopterState {
+  x: number;
+  y: number;
+  z: number;
+  /** 机头朝向 */
+  yaw: number;
+  /** 加速时的低头、转弯时向转弯一侧的侧倾（弧度），都是 0–0.4 */
+  pitch: number;
+  roll: number;
+  /** 探照灯照到的地面位置 */
+  lightX: number;
+  lightY: number;
+  lightZ: number;
+}
 
 const roadPoint = { x: 0, z: 0, yaw: 0, axis: 'ns' as 'ns' | 'ew', dist: 0 };
 const lane: LaneResult = { steer: 0, throttle: 0, brake: 0, progress: 0 };
@@ -94,6 +180,25 @@ export class PoliceSystem {
   private blinkTimer = 0;
   private dispatchTimer = 0;
   private readonly nodes = { behind: -1, ahead: -1 };
+  /** 当前的一处路障（两辆横着的警车与车后的步警）；没有时为 null */
+  roadblock: { x: number; z: number; vehicles: Vehicle[]; cops: Actor[] } | null = null;
+  /** 出动中的直升机；没有时为 null */
+  helicopter: HelicopterState | null = null;
+  private roadblockCooldown = 0;
+  /** 路障的步警各自的岗位：守在那里，玩家靠近才出击 */
+  private readonly posts = new Map<Actor, { x: number; z: number }>();
+  /** 还在赶路的特警防暴车；下车之后就不归这里管了 */
+  private swatVan: Vehicle | null = null;
+  private swatCooldown = 0;
+  private heliLeaving = false;
+  private heliLeaveTime = 0;
+  private heliOrbit = 0;
+  private heliVX = 0;
+  private heliVY = 0;
+  private heliVZ = 0;
+  private readonly heliAway = { x: 0, z: 0 };
+  private readonly roofBoxes: StaticBox[] = [];
+  private readonly roadblockPoint: RoadblockPoint = { x: 0, z: 0, d: 0 };
 
   constructor(private readonly world: World) {
     world.onCrime = (amount) => this.addHeat(amount);
@@ -185,6 +290,9 @@ export class PoliceSystem {
       this.dispatchTimer = 0.8;
       this.dispatch(player, viewYaw, density);
     }
+    this.swatCooldown -= dt;
+    this.updateRoadblock(player, dt);
+    this.updateHelicopter(player, dt);
     for (const vehicle of world.vehicles) {
       if (vehicle.controller === 'police' && !vehicle.wrecked) this.driveCar(vehicle, player, dt);
     }
@@ -234,6 +342,8 @@ export class PoliceSystem {
         if (distance > 45) actor.remove = true;
         continue;
       }
+      // 路障的步警是另外派的，不占追捕队伍的名额，否则名额全被守在几百米外的人占着
+      if (this.posts.has(actor)) continue;
       cops++;
       if (distance > farthestCopDistance) {
         farthestCopDistance = distance;
@@ -243,12 +353,17 @@ export class PoliceSystem {
     if (this.stars === 0) return;
     if (cars > wantCars && farthestCar && farthestCarDistance > 90) this.retire(farthestCar);
     if (cops > wantCops && farthestCop && farthestCopDistance > 50) farthestCop.remove = true;
-    if (cars < wantCars) this.spawnCar(px, pz, viewYaw);
+    if (cars < wantCars) this.spawnCar(px, pz, viewYaw, 'police');
     if (cops < wantCops) this.spawnCop(px, pz, viewYaw);
+    // 五星：一辆载着特警的防暴车，打掉之后隔一会儿再补一辆
+    if (this.stars >= 5 && this.swatCooldown <= 0 && (!this.swatVan || this.swatVan.wrecked || this.swatVan.remove)) {
+      this.swatCooldown = SWAT_COOLDOWN;
+      this.swatVan = this.spawnCar(px, pz, viewYaw, 'swat');
+    }
   }
 
-  /** 在视野外的道路上生成一辆载着警察、朝玩家方向驶来的警车 */
-  private spawnCar(px: number, pz: number, viewYaw: number): boolean {
+  /** 在视野外的道路上生成一辆载着警察、朝玩家方向驶来的警车；生成不了时返回 null */
+  private spawnCar(px: number, pz: number, viewYaw: number, type: 'police' | 'swat'): Vehicle | null {
     const world = this.world;
     const net = world.city.roadNetwork;
     for (let tries = 0; tries < 10; tries++) {
@@ -259,7 +374,6 @@ export class PoliceSystem {
       if (!net.snapToRoad(x, z, roadPoint) || roadPoint.dist > 14 || inView(x, z, px, pz, viewYaw)) continue;
       const d = roadPoint.axis === 'ns' ? (pz < z ? 3 : 2) : px < x ? 0 : 1;
       if (!nodesAlong(net, roadPoint.x, roadPoint.z, d, this.nodes)) continue;
-      const type = this.stars >= 5 && Math.random() < 0.35 ? 'swat' : 'police';
       const vehicle = world.spawnVehicle(type, roadPoint.x + RIGHT_X[d] * 5.25, roadPoint.z + RIGHT_Z[d] * 5.25, DIR_YAW[d]);
       vehicle.controller = 'police';
       vehicle.siren = true;
@@ -270,15 +384,16 @@ export class PoliceSystem {
       vehicle.handbrake = false;
       vehicle.speed = 12;
       vehicle.vel.set(-Math.sin(vehicle.yaw) * 12, 0, -Math.cos(vehicle.yaw) * 12);
-      const crew = Math.min(type === 'swat' ? 3 : 2, vehicle.spec.seats);
+      const swat = type === 'swat';
+      const crew = Math.min(swat ? 4 : 2, vehicle.spec.seats);
       for (let seat = 0; seat < crew; seat++) {
-        const cop = world.addActor(new Actor('cop', randomLook('cop'), { health: this.stars >= 4 ? 160 : 120 }));
+        const cop = world.addActor(new Actor('cop', randomLook('cop'), { health: swat ? 220 : this.stars >= 4 ? 160 : 120 }));
         cop.weapon = 'pistol';
         world.enterVehicle(cop, vehicle, seat);
       }
-      return true;
+      return vehicle;
     }
-    return false;
+    return null;
   }
 
   /** 在视野外的人行道上生成一名步警 */
@@ -324,11 +439,13 @@ export class PoliceSystem {
     vehicle.haltTime = Math.abs(vehicle.speed) < 1.5 ? vehicle.haltTime + dt : 0;
 
     // 下车步战：开到近处停下；玩家的车停着不动（等灯、抛锚）时也下车来抓人；
-    // 步行的玩家在 45 米内而警车停滞太久（被堵住、贴着墙）同样下车，不坐在车里干等
+    // 步行的玩家在 45 米内而警车停滞太久（被堵住、贴着墙）同样下车，不坐在车里干等。
+    // 特警车不等玩家停车：追到近处就减速，四个人一起下来
     const target = player.vehicle;
     const playerOnFoot = !target;
-    const targetStopped = !target || Math.abs(target.speed) < 1.5;
-    const arrive = dist < 20 || (playerOnFoot && dist < 45 && vehicle.haltTime > 1.2);
+    const swat = vehicle === this.swatVan;
+    const targetStopped = swat || !target || Math.abs(target.speed) < 1.5;
+    const arrive = dist < 20 || (playerOnFoot && dist < 45 && vehicle.haltTime > 1.2) || (swat && dist < 26);
     if (arrive && targetStopped && Math.abs(vehicle.speed) < 3.5 && vehicle.deployCooldown <= 0) {
       vehicle.deployCooldown = 8;
       const crew = [...vehicle.passengers].filter((cop): cop is Actor => cop !== null);
@@ -339,6 +456,7 @@ export class PoliceSystem {
         cop.threatZ = tz;
       }
       this.park(vehicle);
+      if (swat) this.swatVan = null;
       return;
     }
 
@@ -361,8 +479,10 @@ export class PoliceSystem {
       // 目标已经在身后：刹住再倒车掉头（倒车时反打方向）
       const overshoot = Math.abs(err) > 2.2 && dist < 12;
       vehicle.steerInput = overshoot ? -clamp(err * 2.4, -1, 1) : clamp(err * 2.6, -1, 1);
-      // 玩家步行：按剩余距离收油，停在 16 米外，不撞人；玩家开车：追上去挤撞，相对车速封顶
-      const limit = playerOnFoot ? Math.min(14, Math.sqrt(12 * Math.max(0, dist - 16))) : Math.min(vehicle.spec.cruise * 1.6, Math.abs(target!.speed) + 9);
+      // 玩家步行：按剩余距离收油，停在 16 米外，不撞人；玩家开车：追上去挤撞，相对车速封顶；
+      // 特警车到了近处先收油慢慢贴近，进了下车的距离就刹停
+      let limit = playerOnFoot ? Math.min(14, Math.sqrt(12 * Math.max(0, dist - 16))) : Math.min(vehicle.spec.cruise * 1.6, Math.abs(target!.speed) + 9);
+      if (swat && !playerOnFoot && dist < SWAT_DEPLOY_RANGE) limit = Math.min(limit, dist < 26 ? 0 : 6);
       const diff = (overshoot ? 0 : limit) - vehicle.speed;
       vehicle.throttle = overshoot ? 0 : clamp(diff * 0.4, 0, 1);
       vehicle.brake = overshoot ? 1 : clamp(-diff * 0.3, 0, 1);
@@ -445,6 +565,192 @@ export class PoliceSystem {
     }
     for (const vehicle of this.world.vehicles) if (vehicle.controller === 'police') this.retire(vehicle);
     for (const actor of this.world.actors) if (actor.role === 'cop') actor.remove = true;
+    this.helicopter = null;
+    this.clearRoadblock();
+    this.swatVan = null;
+    this.roadblockCooldown = 0;
+  }
+
+  // ---------------------------------------------------------------- 路障
+
+  /** 三星起、玩家开车在路上跑的时候，隔一阵在前方设一处路障；通缉降下来或者玩家走远了就撤掉 */
+  private updateRoadblock(player: Actor, dt: number): void {
+    const block = this.roadblock;
+    if (block && (this.stars < 3 || Math.hypot(block.x - player.pos.x, block.z - player.pos.z) > ROADBLOCK_RANGE)) this.clearRoadblock();
+    this.roadblockCooldown -= dt;
+    if (this.roadblock || this.stars < 3 || this.roadblockCooldown > 0) return;
+    const vehicle = player.vehicle;
+    if (!vehicle || Math.hypot(vehicle.vel.x, vehicle.vel.z) < 6) return;
+    const point = this.roadblockPoint;
+    const city = this.world.city;
+    if (!findRoadblockPoint(city.roadNetwork, city.elevated, vehicle.pos.x, vehicle.pos.z, yawFromDir(vehicle.vel.x, vehicle.vel.z), ROADBLOCK_AHEAD_MIN, ROADBLOCK_AHEAD_MAX, point)) {
+      // 前方没有合适的路段（快到路口尽头、上了桥）：过一会儿再看
+      this.roadblockCooldown = 2;
+      return;
+    }
+    // 那里正好有车经过就先不设，凭空叠在一起会把两辆车弹开
+    if (this.world.vehicles.some((other) => Math.hypot(other.pos.x - point.x, other.pos.z - point.z) < 10)) {
+      this.roadblockCooldown = 1.5;
+      return;
+    }
+    this.roadblockCooldown = ROADBLOCK_COOLDOWN + Math.random() * 4;
+    this.roadblock = this.buildRoadblock(point);
+  }
+
+  /** 两辆警车车头相对横在玩家这一侧的车道上，成一个尖头朝前的楔形；两名步警守在车后 */
+  private buildRoadblock(point: RoadblockPoint): { x: number; z: number; vehicles: Vehicle[]; cops: Actor[] } {
+    const world = this.world;
+    const d = point.d;
+    const fx = DIR_X[d];
+    const fz = DIR_Z[d];
+    const rx = RIGHT_X[d];
+    const rz = RIGHT_Z[d];
+    // right、forward 是相对路障中心，沿右方向与前进方向的偏移
+    const place = (right: number, forward: number, toRight: number): Vehicle => {
+      // 车身几乎横在路上，车头略微朝向玩家来的方向；toRight 为正表示车头指向右侧
+      const car = world.spawnVehicle('police', point.x + rx * right + fx * forward, point.z + rz * right + fz * forward, yawFromDir(fx * 0.3 + rx * toRight, fz * 0.3 + rz * toRight));
+      this.park(car);
+      car.siren = true;
+      return car;
+    };
+    // 两辆车一前一后错开、车头相对，把玩家这一侧的车道整个堵死，只往对向车道多占一点；对向的外侧车道还留着可以绕。
+    // 两辆车之间只留一条缝，要过去只能硬闯或者绕到对向车道去
+    const vehicles = [place(4.55, 0.6, -0.95), place(-0.35, -1, 0.95)];
+    const cops: Actor[] = [];
+    for (const right of [1.5, 4]) {
+      const x = point.x + rx * right + fx * 3.4;
+      const z = point.z + rz * right + fz * 3.4;
+      if (world.isBlocked(x, world.groundAt(x, z), z)) continue;
+      const cop = world.addActor(new Actor('cop', randomLook('cop'), { health: 140 }));
+      cop.pos.set(x, world.groundAt(x, z), z);
+      cop.yaw = DIR_YAW[d] + Math.PI;
+      cop.weapon = 'pistol';
+      cop.setState('chase');
+      cops.push(cop);
+      this.posts.set(cop, { x, z });
+    }
+    return { x: point.x, z: point.z, vehicles, cops };
+  }
+
+  /** 撤掉路障：步警收队；警车离玩家远就直接收走，近处留成一辆熄了警灯的空车，免得当着玩家的面消失 */
+  private clearRoadblock(): void {
+    const block = this.roadblock;
+    if (!block) return;
+    this.roadblock = null;
+    for (const cop of block.cops) {
+      this.posts.delete(cop);
+      cop.remove = true;
+    }
+    const player = this.world.player;
+    for (const vehicle of block.vehicles) {
+      vehicle.siren = false;
+      // 已经被撞爆、被别的系统接手（比如被玩家抢走）的，留给它们自己的流程处理
+      if (vehicle.controller === 'none' && (!player || Math.hypot(vehicle.pos.x - player.pos.x, vehicle.pos.z - player.pos.z) > 90)) vehicle.remove = true;
+    }
+  }
+
+  // ---------------------------------------------------------------- 直升机
+
+  /** (x, z) 周围 radius 米内最高的建筑顶；周围没有建筑时返回 −Infinity */
+  private roofHeight(x: number, z: number, radius: number): number {
+    const boxes = this.world.collision.query(x - radius, z - radius, x + radius, z + radius, this.roofBoxes, COLLISION_TAG.building);
+    let top = -Infinity;
+    for (const box of boxes) if (box.maxY > top) top = box.maxY;
+    return top;
+  }
+
+  /**
+   * 四星起出动一架直升机：跟着玩家上空慢慢盘旋，探照灯照着玩家；星级降下来之后拉高飞走。
+   * 直升机看得再清楚也不算「警察看得见玩家」：不然四星通缉永远甩不掉。
+   */
+  private updateHelicopter(player: Actor, dt: number): void {
+    const world = this.world;
+    const state = this.helicopter;
+    const px = player.pos.x;
+    const pz = player.pos.z;
+    if (!state) {
+      if (this.stars < 4) return;
+      // 从远处的地平线外飞进来
+      const angle = Math.random() * 6.2832;
+      const x = px + Math.cos(angle) * 190;
+      const z = pz + Math.sin(angle) * 190;
+      const ground = world.groundAt(x, z);
+      this.helicopter = { x, y: (Number.isNaN(ground) ? WATER_LEVEL : ground) + 75, z, yaw: yawFromDir(px - x, pz - z), pitch: 0, roll: 0, lightX: px, lightY: player.pos.y, lightZ: pz };
+      this.heliLeaving = false;
+      this.heliVX = ((px - x) / 190) * HELI_SPEED * 0.9;
+      this.heliVY = 0;
+      this.heliVZ = ((pz - z) / 190) * HELI_SPEED * 0.9;
+      return;
+    }
+
+    let tx: number;
+    let ty: number;
+    let tz: number;
+    if (this.stars >= 4) {
+      // 悬停点在玩家上空沿一个小圈慢慢转，追车时略微赶到前面；楼顶比这个高度还高时要飞到楼顶上面去
+      this.heliLeaving = false;
+      this.heliOrbit += dt * HELI_ORBIT_RATE;
+      tx = px + player.vel.x * 0.8 + Math.cos(this.heliOrbit) * HELI_ORBIT_RADIUS;
+      tz = pz + player.vel.z * 0.8 + Math.sin(this.heliOrbit) * HELI_ORBIT_RADIUS;
+      ty = Math.max(player.pos.y, this.roofHeight(px, pz, 5)) + HELI_HEIGHT;
+    } else {
+      // 撤走：朝远离玩家的方向拉高飞出视野，几秒后回收
+      if (!this.heliLeaving) {
+        this.heliLeaving = true;
+        this.heliLeaveTime = 0;
+        const dx = state.x - px;
+        const dz = state.z - pz;
+        const distance = Math.hypot(dx, dz) || 1;
+        this.heliAway.x = state.x + (dx / distance) * 700;
+        this.heliAway.z = state.z + (dz / distance) * 700;
+      }
+      this.heliLeaveTime += dt;
+      if (this.heliLeaveTime > 5) {
+        this.helicopter = null;
+        return;
+      }
+      tx = this.heliAway.x;
+      tz = this.heliAway.z;
+      ty = state.y + 200;
+    }
+
+    // 带惯性的跟随：速度逐渐趋近「目标速度」（离得越远越快，有上限）
+    const dx = tx - state.x;
+    const dz = tz - state.z;
+    const distance = Math.hypot(dx, dz);
+    const speed = Math.min(HELI_SPEED, distance * 0.6);
+    const ease = 1 - Math.exp(-dt / 0.8);
+    const oldVX = this.heliVX;
+    const oldVZ = this.heliVZ;
+    this.heliVX += ((distance > 0.01 ? (dx / distance) * speed : 0) - this.heliVX) * ease;
+    this.heliVZ += ((distance > 0.01 ? (dz / distance) * speed : 0) - this.heliVZ) * ease;
+    this.heliVY += (clamp((ty - state.y) * 0.9, -10, this.heliLeaving ? 22 : 18) - this.heliVY) * ease;
+    state.x += this.heliVX * dt;
+    state.z += this.heliVZ * dt;
+    state.y += this.heliVY * dt;
+    // 不能钻进楼里：现在所在的位置和下一秒要到的位置，上方都要给旋翼留出空间。升得快、降得慢，免得贴着屋顶擦过去
+    const here = world.groundAt(state.x, state.z);
+    const ahead = world.groundAt(state.x + this.heliVX, state.z + this.heliVZ);
+    const floor =
+      Math.max(Number.isNaN(here) ? WATER_LEVEL : here, Number.isNaN(ahead) ? WATER_LEVEL : ahead, this.roofHeight(state.x, state.z, 5), this.roofHeight(state.x + this.heliVX, state.z + this.heliVZ, 5)) + 12;
+    if (state.y < floor) state.y = Math.min(floor, state.y + 34 * dt);
+
+    // 机头对着飞行方向；几乎不动的时候对着玩家
+    const moving = Math.hypot(this.heliVX, this.heliVZ);
+    state.yaw = dampAngle(state.yaw, moving > 6 ? yawFromDir(this.heliVX, this.heliVZ) : yawFromDir(px - state.x, pz - state.z), 2.5, dt);
+    // 加速时低头，往哪边拐就往哪边侧倾：取这一帧速度的变化量在机身前后、左右方向上的分量
+    const ax = clamp((this.heliVX - oldVX) / dt, -40, 40);
+    const az = clamp((this.heliVZ - oldVZ) / dt, -40, 40);
+    const sin = Math.sin(state.yaw);
+    const cos = Math.cos(state.yaw);
+    state.pitch = damp(state.pitch, clamp((ax * -sin + az * -cos) * 0.007, -0.3, 0.3), 6, dt);
+    state.roll = damp(state.roll, clamp((ax * cos + az * -sin) * 0.007, -0.3, 0.3), 6, dt);
+
+    // 探照灯照着玩家脚下
+    const lit = world.groundAt(px, pz);
+    state.lightX = px;
+    state.lightZ = pz;
+    state.lightY = Number.isNaN(lit) ? WATER_LEVEL : lit;
   }
 
   /** 步警：追向玩家；一星贴身逮捕，两星起在射程内开枪 */
@@ -470,6 +776,23 @@ export class PoliceSystem {
     const dist = Math.hypot(dx, dz) || 1;
     const aim = yawFromDir(dx, dz);
     cop.yaw = dampAngle(cop.yaw, aim, 12, dt);
+
+    // 路障的步警守在车后：玩家还在远处就原地持枪戒备，进了射程就站着开枪；玩家再走近，或者自己被撞离了岗位，才冲上去
+    const post = this.posts.get(cop);
+    if (post && dist > ROADBLOCK_HOLD && Math.hypot(cop.pos.x - post.x, cop.pos.z - post.z) < 3) {
+      if (!cop.aiming && this.stars >= 2) cop.fireCooldown = Math.max(cop.fireCooldown, 0.5 + Math.random() * 0.6);
+      cop.aiming = this.stars >= 2;
+      cop.aimYaw = aim;
+      cop.vel.x = 0;
+      cop.vel.z = 0;
+      cop.setState('chase');
+      if (cop.aiming && dist < 34 && cop.fireCooldown <= 0 && this.world.lineOfSight(cop.pos.x, cop.pos.y + 1.5, cop.pos.z, px, py, pz)) {
+        cop.fireCooldown = 1.2 + Math.random();
+        aiShoot(this.world, cop, player, WEAPONS.pistol, 0.3);
+      }
+      return;
+    }
+    if (post) this.posts.delete(cop);
 
     // 逮捕：玩家步行时被贴身，或坐在停下的车里被围住
     const stoppedCar = player.vehicle !== null && Math.abs(player.vehicle.speed) < 1;

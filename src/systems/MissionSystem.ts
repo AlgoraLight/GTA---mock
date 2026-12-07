@@ -425,6 +425,69 @@ export function createMissions(world: World): MissionDef[] {
       },
     },
     {
+      id: 'bank-job',
+      title: '银行大劫案',
+      x: clubSol.x,
+      z: clubSol.z,
+      intro: [
+        ['玛丽索尔', '有大生意。市中心那家银行，今晚金库值班的是我们自己人。'],
+        ['玛丽索尔', '我两个伙计进去拿钱，你开车在门口等着，一得手就接上他们走人。'],
+        ['玛丽索尔', '警铃一响就是三颗星。别急着回俱乐部，先把警察甩干净，再去码头仓库。'],
+      ],
+      outro: [
+        ['玛丽索尔', '警察连你的车牌都没看清。钱分好了，你的那份拿走。'],
+        ['玛丽索尔', '只是有一件事想不通：他们怎么会知道我们今晚动手。'],
+      ],
+      reward: 2500,
+      run: function* (ctx: MissionContext) {
+        yield* ctx.dialog(this.intro);
+        const world = ctx.world;
+        const bank = place(world, 'bank');
+        const warehouse = place(world, 'lockup');
+        const car = yield* ctx.stealVehicle('sedan', clubSol.x + 5, clubSol.z + 5.25, -Math.PI / 2, 0x1c1f26, '坐上停在俱乐部门口的黑色轿车');
+        yield* ctx.driveTo(bank.x, bank.z, 7, '把车开到市中心银行门口接应', car);
+        // 同伙从银行大门（地块南立面）跑向车；警铃一响就是三颗星
+        ctx.setWanted(3);
+        const crew = [0, 1].map((index) => {
+          const actor = world.spawnActor(new Actor('ped', randomLook('gang')), bank.x + (index === 0 ? -1.5 : 1.5), bank.z - 14);
+          return actor;
+        });
+        yield {
+          text: '保持在车旁，等同伙上车',
+          blips: () => crew.filter((member) => member.vehicle !== car).map((member) => ({ x: member.pos.x, z: member.pos.z, color: YELLOW })),
+          done: () => {
+            for (const member of crew) {
+              if (member.vehicle === car) continue;
+              const dx = car.pos.x - member.pos.x;
+              const dz = car.pos.z - member.pos.z;
+              const distance = Math.hypot(dx, dz) || 1;
+              if (distance < 3.4) {
+                // 上车后不再受惊乱跑
+                member.panicTime = 0;
+                world.enterVehicle(member, car, crew.indexOf(member) + 1);
+              } else {
+                // 受惊逃跑是「背对威胁点跑」：把威胁点放在自己身后、车的反方向，每帧重新瞄准，跑丢、被挤开都会折回来
+                world.panicActor(member, member.pos.x - (dx / distance) * 6, member.pos.z - (dz / distance) * 6, 1.2);
+              }
+            }
+            return crew.every((member) => member.vehicle === car);
+          },
+          fail: () => {
+            if (car.wrecked) return '接应的车被毁了';
+            if (crew.some((member) => !member.alive || !world.actors.includes(member))) return '同伙没能上车';
+            return null;
+          },
+        };
+        yield* ctx.loseWanted('甩掉 3 星通缉');
+        yield* ctx.driveTo(warehouse.x, warehouse.z + 5, 8, '把车开回码头仓库', car);
+        // 人下了车就散场：他们不是这辆车的主人，留着会被当成路人
+        for (const member of crew) {
+          world.leaveVehicle(member);
+          member.remove = true;
+        }
+      },
+    },
+    {
       id: 'rat-run',
       title: '捉内鬼',
       x: clubSol.x,
@@ -447,6 +510,40 @@ export function createMissions(world: World): MissionDef[] {
           blips: () => (rat.wrecked || rat.controller === 'player' || !rat.driver ? [] : [{ x: rat.pos.x, z: rat.pos.z, color: '#ff4a4a' }]),
           done: () => rat.wrecked || rat.controller === 'player' || !rat.driver || !rat.driver.alive,
         };
+      },
+    },
+    {
+      id: 'port-raid',
+      title: '港口突袭',
+      x: clubSol.x,
+      z: clubSol.z,
+      intro: [
+        ['玛丽索尔', '科斯塔有一批军火，今晚就停在港区堆场，看守的都是他的人。'],
+        ['玛丽索尔', '把这把冲锋枪带上，杀进去，开走装货的那辆皮卡。'],
+        ['玛丽索尔', '出了堆场就会被警察盯上。甩掉他们以后把车交给德克斯，他答应给你弄一把好枪。'],
+      ],
+      outro: [
+        ['玛丽索尔', '货到手了。德克斯已经把答应你的步枪备好。'],
+        ['玛丽索尔', '军火的事一了，就只剩下最后一个人了。'],
+      ],
+      reward: 3000,
+      run: function* (ctx: MissionContext) {
+        yield* ctx.dialog(this.intro);
+        const world = ctx.world;
+        // 堆场里的一片空地：四周是集装箱，离最近的路口四十多米，只能从堆场里的通道开进去
+        const stashX = -40;
+        const stashZ = 324;
+        ctx.give('smg', 150);
+        yield* ctx.goto(stashX, stashZ, 16, '杀进港区堆场');
+        const guards = ctx.spawnGang(stashX, stashZ, 8, 120);
+        const truck = world.spawnVehicle('pickup', stashX, stashZ, -Math.PI / 2, 0x4b5a3a);
+        truck.controller = 'mission';
+        yield* ctx.killAll(guards, '消灭看守军火的帮派成员');
+        yield* ctx.enterVehicle(truck, '抢运载军火的皮卡');
+        ctx.setWanted(3);
+        yield* ctx.loseWanted('甩开追兵');
+        yield* ctx.driveTo(dex.x, dex.z, 7, '把皮卡开回德克斯的修车厂', truck);
+        ctx.give('rifle', 120);
       },
     },
     {

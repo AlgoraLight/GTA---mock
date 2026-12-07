@@ -1,5 +1,6 @@
 import { HALF_CORRIDOR, ROAD, gridX } from '@/world/constants';
 import { LAND_RECTS, MAP_BOUNDS } from '@/world/layout';
+import type { Settings } from '@/save';
 import type { CityData } from '@/world/types';
 
 /**
@@ -16,6 +17,27 @@ export interface Blip {
   /** 画成方块而不是圆点 */
   square?: boolean;
 }
+
+/** 路线上的一个点（世界坐标） */
+export type RoutePoint = readonly [number, number];
+
+type SettingKey = keyof Settings;
+type SliderKey = Exclude<SettingKey, 'invertY'>;
+
+/** 设置界面上的滑杆：取值范围与数值旁边显示的文字 */
+const SLIDERS: Record<SliderKey, { min: number; max: number; text: (value: number) => string }> = {
+  sensitivity: { min: 0.3, max: 2.5, text: (value) => value.toFixed(2) },
+  volumeMaster: { min: 0, max: 1, text: percent },
+  volumeSfx: { min: 0, max: 1, text: percent },
+  volumeMusic: { min: 0, max: 1, text: percent },
+};
+
+function percent(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
+/** GPS 路线与路径点的颜色 */
+const ROUTE_COLOR = '#ffd23f';
 
 const CSS = `
 #ui-root { font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif; color: #fff; }
@@ -70,6 +92,7 @@ const CSS = `
 #title .logo { position: absolute; left: 60px; top: 9%; font-size: 128px; line-height: 0.95; color: #fff; background: linear-gradient(180deg, #ffe29a 0%, #ff8a5c 48%, #ff4fa3 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; filter: drop-shadow(0 6px 0 rgba(0,0,0,0.75)); }
 #title .tag { position: absolute; left: 64px; top: calc(9% + 250px); font-size: 30px; color: #dfe8f5; text-shadow: 0 2px 0 #000; }
 #title .menu { position: absolute; left: 64px; bottom: 12%; display: flex; flex-direction: column; gap: 10px; }
+#title.quiet .logo, #title.quiet .tag, #title.quiet .menu { visibility: hidden; }
 .panel { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 360px; padding: 26px 34px; background: rgba(8,10,20,0.9); border-radius: 12px; box-shadow: 0 10px 40px rgba(0,0,0,0.6); }
 .panel h2 { margin: 0 0 14px; font-size: 30px; color: #ffd23f; }
 .menu { display: flex; flex-direction: column; gap: 8px; }
@@ -77,9 +100,17 @@ const CSS = `
 .nb-btn:hover, .nb-btn:focus { background: rgba(255,210,63,0.16); border-left-color: #ffd23f; outline: none; }
 .controls { font-size: 17px; line-height: 1.7; color: #cfd8e3; columns: 2; column-gap: 34px; }
 .controls b { color: #fff; font-weight: 600; }
+#settings .panel { min-width: 520px; }
+#settings .row { display: flex; align-items: center; gap: 16px; margin-top: 12px; font-size: 19px; color: #e9edf5; }
+#settings .row label, #settings .row .label { flex: 0 0 128px; }
+#settings .row output { flex: 0 0 58px; text-align: right; font-family: Consolas, 'Courier New', monospace; color: #ffd23f; }
+#settings input[type=range] { flex: 1; min-width: 0; accent-color: #ffd23f; cursor: pointer; }
+#settings .nb-btn.toggle { flex: 0 0 96px; padding: 6px 12px; text-align: center; font-size: 18px; border: 1px solid rgba(255,255,255,0.18); }
+#settings .nb-btn.toggle.on { color: #ffd23f; background: rgba(255,210,63,0.18); border-left-color: #ffd23f; }
 #map { background: rgba(6,8,18,0.94); }
 #map canvas { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
 #map .hint { position: absolute; left: 24px; top: 20px; font-size: 18px; color: #cfd8e3; }
+#map .nb-btn { position: absolute; right: 24px; top: 14px; padding: 6px 14px; font-size: 18px; border: 1px solid rgba(255,255,255,0.18); }
 #fade { position: absolute; inset: 0; background: #000; opacity: 0; pointer-events: none; transition: opacity 0.6s; }
 @keyframes nb-blink { 50% { opacity: 0.15; } }
 @keyframes nb-slide { from { transform: translateX(-20px); opacity: 0; } }
@@ -95,6 +126,14 @@ const CONTROLS = `
 <div><b>E</b> 互动（商店、安全屋）</div><div><b>M / Tab</b> 地图</div>
 <div><b>Esc</b> 暂停</div><div><b>F5</b> 快速存档</div>
 </div>`;
+
+const SLIDER_ROWS = (Object.keys(SLIDERS) as SliderKey[])
+  .map((key) => {
+    const label = { sensitivity: '鼠标灵敏度', volumeMaster: '主音量', volumeSfx: '音效', volumeMusic: '音乐' }[key];
+    const { min, max } = SLIDERS[key];
+    return `<div class="row"><label for="set-${key}">${label}</label><input type="range" id="set-${key}" min="${min}" max="${max}" step="0.05"><output id="out-${key}"></output></div>`;
+  })
+  .join('\n    ');
 
 const HUD_HTML = `
 <div id="hud" style="display:none">
@@ -129,6 +168,7 @@ const HUD_HTML = `
     <button class="nb-btn" id="btn-new">开始新游戏</button>
     <button class="nb-btn" id="btn-continue">继续游戏</button>
     <button class="nb-btn" id="btn-help">操作说明</button>
+    <button class="nb-btn" id="btn-settings">设置</button>
   </div>
 </div>
 <div id="pause" class="screen">
@@ -138,6 +178,7 @@ const HUD_HTML = `
       <button class="nb-btn" id="btn-resume">继续</button>
       <button class="nb-btn" id="btn-map">地图</button>
       <button class="nb-btn" id="btn-pause-help">操作说明</button>
+      <button class="nb-btn" id="btn-pause-settings">设置</button>
       <button class="nb-btn" id="btn-quit">回到标题</button>
     </div>
   </div>
@@ -147,7 +188,14 @@ const HUD_HTML = `
     <div class="menu" style="margin-top:18px"><button class="nb-btn" id="btn-help-back">返回</button></div>
   </div>
 </div>
-<div id="map" class="screen"><div class="hint">按 M 或 Esc 关闭地图</div><canvas id="mapcanvas"></canvas></div>
+<div id="settings" class="screen">
+  <div class="panel"><h2 class="nb-display">设置</h2>
+    ${SLIDER_ROWS}
+    <div class="row"><span class="label">Y 轴反转</span><button class="nb-btn toggle" id="btn-set-invert">关</button></div>
+    <div class="menu" style="margin-top:22px"><button class="nb-btn" id="btn-settings-back">返回</button></div>
+  </div>
+</div>
+<div id="map" class="screen"><div class="hint">按 M 或 Esc 关闭地图 · 点击地图设置路径点</div><button class="nb-btn" id="btn-clear-waypoint" style="display:none">清除路径点</button><canvas id="mapcanvas"></canvas></div>
 <div id="fade"></div>`;
 
 /** 「回到标题」按钮平时的文字；点过一次后换成确认警告 */
@@ -201,6 +249,7 @@ export class HUD {
   private readonly title!: HTMLElement;
   private readonly pause!: HTMLElement;
   private readonly help!: HTMLElement;
+  private readonly settings!: HTMLElement;
   private readonly map!: HTMLElement;
   private areaTimer = 0;
   private titleTimer = 0;
@@ -213,6 +262,10 @@ export class HUD {
   private readonly noteTimers: { node: HTMLElement; left: number }[] = [];
   /** 「回到标题」点过一次、等玩家再点一次确认 */
   private quitArmed = false;
+  /** 地图上设的路径点（世界坐标）；没有路径点时为 null */
+  private waypoint: { x: number; z: number } | null = null;
+  /** 全图最近一次绘制时的缩放：点击换算成世界坐标要用 */
+  private mapViewScale = 1;
 
   constructor(root: HTMLElement, private readonly city: CityData) {
     const style = document.createElement('style');
@@ -245,6 +298,7 @@ export class HUD {
     this.title = el('title');
     this.pause = el('pause');
     this.help = el('help');
+    this.settings = el('settings');
     this.map = el('map');
     this.healthBar = el('bar-health').querySelector('i') as HTMLElement;
     this.armorBar = el('bar-armor').querySelector('i') as HTMLElement;
@@ -331,7 +385,16 @@ export class HUD {
     this.fadeNode.style.opacity = String(opacity);
   }
 
-  bind(actions: { new: () => void; continue: () => void; help: () => void; resume: () => void; map: () => void; quit: () => void }): void {
+  /** 直接切到黑场、不做淡出；之后再调用 fade(0) 就是从黑场淡入 */
+  cutToBlack(): void {
+    this.fadeNode.style.transition = 'none';
+    this.fadeNode.style.opacity = '1';
+    // 强制样式立即生效，否则紧接着恢复过渡时浏览器会把前后两次修改合并，黑场根本不出现
+    void this.fadeNode.offsetWidth;
+    this.fadeNode.style.transition = '';
+  }
+
+  bind(actions: { new: () => void; continue: () => void; help: () => void; resume: () => void; map: () => void; quit: () => void; settings?: () => void }): void {
     el('btn-new').onclick = actions.new;
     el('btn-continue').onclick = actions.continue;
     el('btn-help').onclick = actions.help;
@@ -339,6 +402,12 @@ export class HUD {
     el('btn-help-back').onclick = actions.help;
     el('btn-resume').onclick = actions.resume;
     el('btn-map').onclick = actions.map;
+    // 标题画面与暂停菜单的「设置」、设置界面的「返回」走同一个切换：设置界面开着时它是关闭，没开时它是打开
+    if (actions.settings) {
+      el('btn-settings').onclick = actions.settings;
+      el('btn-pause-settings').onclick = actions.settings;
+      el('btn-settings-back').onclick = actions.settings;
+    }
     // 回到标题会丢掉上次存档之后的进度：第一次点只是亮出警告，再点一次才真的走
     const quit = el('btn-quit');
     quit.onclick = () => {
@@ -349,6 +418,74 @@ export class HUD {
       }
       actions.quit();
     };
+  }
+
+  /** 显示或隐藏设置界面；打开时把滑杆与开关摆成 values 的样子 */
+  showSettings(on: boolean, values?: Settings): void {
+    this.setScreen(this.settings, on);
+    // 从标题画面进来时，标题的标志、标语和菜单先藏起来，只留它那层渐变当背景：设置面板是居中的，会和左边的标语叠在一起
+    this.title.classList.toggle('quiet', on && this.title.classList.contains('on'));
+    if (!on || !values) return;
+    // 每次打开都按当前设置摆好滑杆与开关：设置也可能在别处被改过
+    for (const key of Object.keys(SLIDERS) as SliderKey[]) {
+      el<HTMLInputElement>(`set-${key}`).value = String(values[key]);
+      this.showSetting(key, values[key]);
+    }
+    this.showSetting('invertY', values.invertY);
+  }
+
+  /**
+   * 设置界面上的改动：滑杆拖动、开关点选时立刻回调，由调用方应用并保存。
+   * 滑杆的取值范围写在了 input 上，这里不再校验。
+   */
+  bindSettings(change: (key: SettingKey, value: number | boolean) => void): void {
+    for (const key of Object.keys(SLIDERS) as SliderKey[]) {
+      const input = el<HTMLInputElement>(`set-${key}`);
+      input.addEventListener('input', () => {
+        const value = Number(input.value);
+        this.showSetting(key, value);
+        change(key, value);
+      });
+    }
+    const invert = el('btn-set-invert');
+    invert.onclick = () => {
+      const value = !invert.classList.contains('on');
+      this.showSetting('invertY', value);
+      change('invertY', value);
+    };
+  }
+
+  /** 更新设置界面上一个项目旁边显示的数值或开关状态 */
+  private showSetting(key: SettingKey, value: number | boolean): void {
+    if (key === 'invertY') {
+      const invert = el('btn-set-invert');
+      const on = value === true;
+      invert.classList.toggle('on', on);
+      invert.textContent = on ? '开' : '关';
+      return;
+    }
+    el<HTMLOutputElement>(`out-${key}`).textContent = SLIDERS[key].text(value as number);
+  }
+
+  /**
+   * 全图上点一下：把点击位置换算成世界坐标交给 pick；「清除路径点」交给 clear。
+   * 全图每一帧都在重画，画布的位置与缩放以点击那一刻为准。
+   */
+  bindMap(pick: (x: number, z: number) => void, clear: () => void): void {
+    this.map.addEventListener('click', (event) => {
+      // 只响应点在地图本身上的：右上角的按钮也在这一层里，点它不能顺带在那个角上设个路径点
+      if (event.target !== this.mapView) return;
+      const rect = this.mapView.getBoundingClientRect();
+      const scale = this.mapScale * this.mapViewScale;
+      pick((event.clientX - rect.left) / scale + MAP_BOUNDS.minX, (event.clientY - rect.top) / scale + MAP_BOUNDS.minZ);
+    });
+    el('btn-clear-waypoint').onclick = clear;
+  }
+
+  /** 设置或清除路径点：它画在雷达与全图上；「清除路径点」按钮只在有路径点时显示 */
+  setWaypoint(point: { x: number; z: number } | null): void {
+    this.waypoint = point;
+    el('btn-clear-waypoint').style.display = point ? '' : 'none';
   }
 
   setMoney(amount: number): void {
@@ -483,9 +620,9 @@ export class HUD {
 
   /**
    * 雷达：以玩家为中心、随视角旋转的小地图。
-   * range 是从中心到雷达边缘对应的米数。
+   * range 是从中心到雷达边缘对应的米数。route 是 GPS 路线（世界坐标的折线），连同路径点一起画在标记下面。
    */
-  drawRadar(x: number, z: number, yaw: number, range: number, blips: readonly Blip[]): void {
+  drawRadar(x: number, z: number, yaw: number, range: number, blips: readonly Blip[], route: readonly RoutePoint[] = []): void {
     const canvas = this.radar;
     const ctx = canvas.getContext('2d')!;
     const w = canvas.width;
@@ -509,6 +646,19 @@ export class HUD {
 
     const cos = Math.cos(yaw);
     const sin = Math.sin(yaw);
+    const project = (wx: number, wz: number): [number, number] => {
+      const dx = wx - x;
+      const dz = wz - z;
+      return [cx + (dx * cos - dz * sin) * (radius / range), cy + (dx * sin + dz * cos) * (radius / range)];
+    };
+    // 路线超出雷达的部分被画布边界裁掉；路径点贴在雷达边缘上，远远的也看得见它在哪个方向
+    this.strokeRoute(ctx, route.map((point) => project(point[0], point[1])));
+    const marker = this.waypoint ? project(this.waypoint.x, this.waypoint.z) : null;
+    if (marker) {
+      const length = Math.hypot(marker[0] - cx, marker[1] - cy);
+      const limit = radius - 12;
+      this.strokeWaypoint(ctx, length > limit ? cx + ((marker[0] - cx) * limit) / length : marker[0], length > limit ? cy + ((marker[1] - cy) * limit) / length : marker[1]);
+    }
     for (const blip of blips) {
       const dx = blip.x - x;
       const dz = blip.z - z;
@@ -557,19 +707,22 @@ export class HUD {
     ctx.stroke();
   }
 
-  /** 全图：整张底图缩放到窗口大小，标出玩家与各个标记 */
-  drawMap(x: number, z: number, yaw: number, blips: readonly Blip[]): void {
+  /** 全图：整张底图缩放到窗口大小，标出玩家与各个标记；GPS 路线与路径点画在标记下面 */
+  drawMap(x: number, z: number, yaw: number, blips: readonly Blip[], route: readonly RoutePoint[] = []): void {
     const canvas = this.mapView;
     const pad = 40;
     const availW = Math.max(320, window.innerWidth - pad * 2);
     const availH = Math.max(240, window.innerHeight - pad * 2);
     const k = Math.min(availW / this.mapCanvas.width, availH / this.mapCanvas.height);
+    this.mapViewScale = k;
     canvas.width = Math.floor(this.mapCanvas.width * k);
     canvas.height = Math.floor(this.mapCanvas.height * k);
     const ctx = canvas.getContext('2d')!;
     ctx.drawImage(this.mapCanvas, 0, 0, canvas.width, canvas.height);
     const px = (wx: number): number => (wx - MAP_BOUNDS.minX) * this.mapScale * k;
     const pz = (wz: number): number => (wz - MAP_BOUNDS.minZ) * this.mapScale * k;
+    this.strokeRoute(ctx, route.map((point) => [px(point[0]), pz(point[1])]));
+    if (this.waypoint) this.strokeWaypoint(ctx, px(this.waypoint.x), pz(this.waypoint.z));
     for (const blip of blips) {
       ctx.fillStyle = blip.color;
       ctx.strokeStyle = '#000';
@@ -594,6 +747,36 @@ export class HUD {
     ctx.fill();
     ctx.stroke();
     ctx.restore();
+  }
+
+  /** GPS 路线：先描一圈深色边再画亮色线，压在浅色的道路上也看得清 */
+  private strokeRoute(ctx: CanvasRenderingContext2D, points: readonly (readonly [number, number])[]): void {
+    if (points.length < 2) return;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (const [color, width] of [['rgba(0,0,0,0.6)', 7], [ROUTE_COLOR, 4]] as const) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(points[0][0], points[0][1]);
+      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+      ctx.stroke();
+    }
+  }
+
+  /** 路径点：描边的环加中心一个点，一眼能和任务、商店这些实心标记区分开 */
+  private strokeWaypoint(ctx: CanvasRenderingContext2D, x: number, y: number): void {
+    ctx.beginPath();
+    ctx.arc(x, y, 9, 0, 6.2832);
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fill();
+    ctx.strokeStyle = ROUTE_COLOR;
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, 6.2832);
+    ctx.fillStyle = ROUTE_COLOR;
+    ctx.fill();
   }
 
   showMap(on: boolean): void {

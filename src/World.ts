@@ -77,6 +77,8 @@ export interface KnockProp {
 
 const KNOCKABLE: ReadonlySet<PropType> = new Set<PropType>(['lamp', 'hydrant', 'trash', 'umbrella', 'mailbox']);
 const PROP_CELL = 16;
+/** 两个步行角色圆心之间的最小距离（各自的碰撞半径 0.36 之和） */
+const ACTOR_SPACE = 0.72;
 
 /** 每种车型的座位在自身坐标系里的位置（x 向左、z 向后），下标即座位号，0 是驾驶位 */
 export function seatPosition(spec: VehicleSpec, seat: number): readonly [number, number, number] {
@@ -499,16 +501,21 @@ export class World {
       const dx = p.x - other.pos.x;
       const dz = p.z - other.pos.z;
       const d2 = dx * dx + dz * dz;
-      if (d2 >= 0.6 || d2 < 1e-6) continue;
+      // 只在真正重叠时才推开。检查范围要是比 ACTOR_SPACE 大，推开量在这个范围之外就成了负数，变成把对方吸过来的力：
+      // 角色会被吸在别人身边的一圈里出不去，绕着对方打转
+      if (d2 >= ACTOR_SPACE * ACTOR_SPACE || d2 < 1e-6) continue;
       const d = Math.sqrt(d2);
-      const push = (0.72 - d) * 0.5;
+      // 对方站着不动（等灯的行人、站着的玩家）时，走动的角色全部让开。各让一半的话，走动的一方会以三分之一的步速
+      // 把站着的人一路推着走：既挪动了别人，自己也只是慢下来，绕障也判断不出「前面被挡住了」。
+      // 玩家推开人群时不在此列，否则站着不动的行人会像柱子一样把路堵死
+      const push = (ACTOR_SPACE - d) * (actor.role !== 'player' && other.speed < 0.3 ? 1 : 0.5);
       p.x += (dx / d) * push;
       p.z += (dz / d) * push;
       // 对方也在走、而且和我的方向相反：让路的幅度随「正对程度」增大
       if (other.speed < 0.3) continue;
       const headOn = Math.max(0, -(hx * other.vel.x + hz * other.vel.z) / other.speed);
       if (headOn < 0.2) continue;
-      const side = (0.72 - d) * 0.45 * headOn;
+      const side = (ACTOR_SPACE - d) * 0.45 * headOn;
       p.x -= hz * side;
       p.z += hx * side;
     }

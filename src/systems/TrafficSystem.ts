@@ -245,7 +245,7 @@ export class TrafficSystem {
     }
     for (const actor of world.actors) {
       if (actor.role !== 'ped' || actor.vehicle) continue;
-      if ((actor.pos.x - focusX) ** 2 + (actor.pos.z - focusZ) ** 2 > PED_DESPAWN * PED_DESPAWN) actor.remove = true;
+      if (!actor.keep && (actor.pos.x - focusX) ** 2 + (actor.pos.z - focusZ) ** 2 > PED_DESPAWN * PED_DESPAWN) actor.remove = true;
     }
     // 立刻清掉打了回收标记的，下面的补足才数得准
     world.sweep();
@@ -426,7 +426,7 @@ export class TrafficSystem {
       } else if (actor.role === 'ped') {
         // 开车的行人随车回收，也不占步行的名额；刚坐进车的司机位置还没同步到座位上，更不能按离玩家的距离去算
         if (actor.vehicle) continue;
-        if (d2 > PED_DESPAWN * PED_DESPAWN) actor.remove = true;
+        if (!actor.keep && d2 > PED_DESPAWN * PED_DESPAWN) actor.remove = true;
         else peds++;
       }
     }
@@ -552,7 +552,43 @@ export class TrafficSystem {
       return;
     }
     const speed = 1.25 + (actor.id % 5) * 0.1;
-    steerPastObstacle(actor, dx / dist, dz / dist, dt, steering);
+    // 走向「所在这条边」上前方的某一点，而不是直接走向远处的节点：绕开障碍或者被挤开之后，走几步就能回到人行道中线上。
+    // 直接走向节点的话，离节点越远回得越慢，绕过一辆车之后会斜着在车行道上走出几十米
+    let dirX = dx / dist;
+    let dirZ = dz / dist;
+    const previous = graph.nodes[actor.prevNode];
+    if (previous) {
+      const edgeX = node.x - previous.x;
+      const edgeZ = node.z - previous.z;
+      const length = Math.hypot(edgeX, edgeZ);
+      if (length > 1e-3) {
+        const fromX = actor.pos.x - previous.x;
+        const fromZ = actor.pos.z - previous.z;
+        const along = (fromX * edgeX + fromZ * edgeZ) / length;
+        const lateral = Math.abs(fromX * edgeZ - fromZ * edgeX) / length;
+        // 偏得越远，瞄准的点也越远：回来的方向始终贴着这条边，不会在障碍物的拐角上猛拐回去
+        const ahead = Math.min(length, Math.max(0, along) + 3 + lateral * 1.5);
+        const toX = previous.x + (edgeX / length) * ahead - actor.pos.x;
+        const toZ = previous.z + (edgeZ / length) * ahead - actor.pos.z;
+        const toTarget = Math.hypot(toX, toZ);
+        if (toTarget > 1e-3) {
+          dirX = toX / toTarget;
+          dirZ = toZ / toTarget;
+        }
+      }
+    }
+    steerPastObstacle(actor, dirX, dirZ, dt, steering);
+    if (actor.turnBack) {
+      // 两边都走不通（比如夹在墙和站着的人之间）：掉头回到上一个路口，从那里换一条路。
+      // 不知道自己是从哪个路口走过来的（受惊乱跑之后），就当作已经掉过头，下一帧重新试
+      actor.turnBack = false;
+      if (actor.prevNode >= 0) {
+        const head = actor.node;
+        actor.node = actor.prevNode;
+        actor.prevNode = head;
+      }
+      return;
+    }
     actor.vel.x = steering.x * speed;
     actor.vel.z = steering.z * speed;
     actor.yaw = dampAngle(actor.yaw, yawFromDir(steering.x, steering.z), 9, dt);

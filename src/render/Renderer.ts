@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { BloomOutputPass, BloomPass } from './Bloom';
+import { HelicopterView } from './HelicopterView';
 
 /**
  * 渲染器：WebGL 上下文、场景、相机、固定的几盏灯、后期处理与自适应分辨率。
@@ -49,6 +50,8 @@ export class Renderer {
   readonly headlights: THREE.SpotLight[];
   readonly searchlight: THREE.SpotLight;
   readonly flash: THREE.PointLight;
+  /** 警用直升机的视图；每帧用 renderer.helicopter.update(police.helicopter, dt, 夜间程度) 更新 */
+  readonly helicopter: HelicopterView;
   readonly fog = new THREE.FogExp2(0xcfe4f0, 0.0006);
   readonly exposure = { value: 1 };
   readonly stats: RenderStats = { fps: 60, pixelRatio: 1, drawCalls: 0, triangles: 0 };
@@ -103,6 +106,9 @@ export class Renderer {
     this.searchlight = makeSpot(0.2, 160);
     this.flash = new THREE.PointLight(0xffc070, 0, 30, 1.6);
     this.scene.add(this.flash);
+    // 直升机的机身、光柱与光斑；探照灯就是上面预留的那一盏，由视图每帧摆位置
+    this.helicopter = new HelicopterView(this.searchlight);
+    this.scene.add(this.helicopter.group);
 
     this.resize();
   }
@@ -166,6 +172,21 @@ export class Renderer {
   }
 
   /**
+   * 提前编译场景里所有材质的着色器程序，包括暂时看不见的对象（只在夜里出现的灯塔光束、路灯光斑等），
+   * 免得它们第一次进画面时卡一下。场景组装完成后调用一次。
+   */
+  precompile(): void {
+    // 开着后期处理时，场景是画进处理链的缓冲区、最后一步才输出到屏幕。着色器程序按「画到哪里」分成不同的版本
+    // （色调映射和颜色空间只在输出到屏幕的那一步做），所以要先把同一个缓冲区绑上再编译，否则编出来的是用不上的版本。
+    const target = this.composer ? this.composer.renderTarget1 : null;
+    this.gl.setRenderTarget(target);
+    this.gl.compile(this.scene, this.camera);
+    this.gl.setRenderTarget(null);
+    // 着色器程序要到第一次使用时才真正等显卡驱动编译完：这里挨个「用」一遍，把等待留在加载阶段
+    for (const program of this.gl.info.programs ?? []) program.getUniforms();
+  }
+
+  /**
    * 把主光的阴影相机对准关注点；按阴影纹素对齐以减少移动时的阴影抖动。
    * @param direction 主光的方向（指向光源），y 不会小于 0.08，避免阴影相机退化
    */
@@ -183,19 +204,18 @@ export class Renderer {
 
   /**
    * 每帧调用一次：统计帧率，并在自适应模式下按实测帧时间升降渲染分辨率。
+   * gameplay 为 false 表示这一帧画面上是菜单：只统计帧率，不据此调整分辨率——
+   * 菜单的界面动画、打开和关闭那一两帧的耗时说明不了游戏本身画不画得动。
    * 返回是否发生了重设尺寸。
    */
-  tick(dt: number): boolean {
+  tick(dt: number, gameplay: boolean): boolean {
     // 超过 45 ms 的帧是被节流或卡住后的补帧，不代表渲染性能
     if (dt <= 0 || dt > 0.045) return false;
     this.stats.fps += (1 / dt - this.stats.fps) * 0.05;
     if (!this.settings.adaptive) return false;
     // 标签页不可见时浏览器会把动画帧节流到很低的频率，这样的帧时间同样说明不了显卡忙不忙
-    if (document.visibilityState !== 'visible') {
-      this.avgFrame = 0;
-      this.fastFrames = 0;
-      this.slowFrames = 0;
-      this.checkTimer = 0;
+    if (!gameplay || document.visibilityState !== 'visible') {
+      this.clearWindow();
       return false;
     }
     this.avgFrame += (dt - this.avgFrame) * 0.05;
@@ -227,6 +247,14 @@ export class Renderer {
     this.sinceChange = 0;
     this.resize();
     return true;
+  }
+
+  /** 清空统计窗口：之后的帧时间重新累计 */
+  private clearWindow(): void {
+    this.avgFrame = 0;
+    this.fastFrames = 0;
+    this.slowFrames = 0;
+    this.checkTimer = 0;
   }
 
   render(): void {

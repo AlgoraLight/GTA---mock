@@ -3,23 +3,28 @@
  * 任何一条断言失败、页面抛出未捕获的异常或打印 console.error，都以非零状态退出。
  *
  *   node tools/smoke.mjs             开发服务器上的源码
- *   node tools/smoke.mjs --dist      构建产物 dist/index.html
+ *   node tools/smoke.mjs --dist      构建产物 dist/index.html（经本地 HTTP 服务打开）
+ *   node tools/smoke.mjs --file      构建产物 dist/index.html（以 file:// 直接打开，等同于双击文件）
  *   node tools/smoke.mjs --headed    显示浏览器窗口并实测帧率，低于 28 fps 判为失败（无头窗口的帧率只报数）
  *   node tools/smoke.mjs --shots     顺带截几张图，存到 smoke-out/
  *   node tools/smoke.mjs --only traffic --repeat 20   只反复跑一个场景，用来追偶发失败
+ *
+ * 页面里的指针锁定是假的（tools/fakePointerLock.js）：真的锁定会把桌面上真实的鼠标限制在页面范围里。
  */
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 import { createServer as createViteServer } from 'vite';
+import { fakePointerLock } from './fakePointerLock.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const argv = process.argv.slice(2);
 const args = new Set(argv);
 const option = (name) => (args.has(name) ? argv[argv.indexOf(name) + 1] : undefined);
 const useDist = args.has('--dist');
+const useFile = args.has('--file');
 const headed = args.has('--headed');
 const shots = args.has('--shots');
 const only = option('--only') ?? null;
@@ -28,8 +33,13 @@ const MEASURE_SECONDS = 6;
 /** 实测平均帧率低于这个值视为不达标 */
 const FPS_FLOOR = 28;
 
-/** 起一个本地服务，返回页面地址；不再用时调用返回的 close */
+/** 起一个本地服务或给出文件地址，返回页面地址；不再用时调用返回的 close */
 async function serve() {
+  if (useFile) {
+    const file = path.join(root, 'dist', 'index.html');
+    if (!existsSync(file)) throw new Error('找不到 dist/index.html，先执行 npm run build');
+    return { url: `${pathToFileURL(file).href}?debug`, close: async () => {} };
+  }
   if (useDist) {
     const file = path.join(root, 'dist', 'index.html');
     if (!existsSync(file)) throw new Error('找不到 dist/index.html，先执行 npm run build');
@@ -103,6 +113,7 @@ try {
   server = await serve();
   browser = await launch();
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  await context.addInitScript(fakePointerLock);
   const page = await context.newPage();
   page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
   page.on('response', (response) => {
@@ -113,9 +124,11 @@ try {
     if (message.type() === 'error' && !message.text().startsWith('Failed to load resource')) problems.push(`console.error: ${message.text()} ${message.location().url ?? ''}`);
   });
 
-  console.log(useDist ? '打开构建产物' : '打开开发服务器');
+  console.log(useFile ? '以 file:// 打开构建产物' : useDist ? '打开构建产物' : '打开开发服务器');
   await page.goto(server.url, { waitUntil: 'load' });
   await page.waitForFunction(() => window.__neonbay && window.__neonbay.ready, null, { timeout: 90000 });
+  // 新局开头从黑场淡入，是按真实时间走的界面动画；截图和断言不等它，这里把过渡关掉，黑场在下一帧直接消失
+  await page.addStyleTag({ content: '#fade { transition: none !important; }' });
   const gpu = await page.evaluate(() => {
     const gl = window.__neonbay.game.renderer.gl.getContext();
     const info = gl.getExtension('WEBGL_debug_renderer_info');
@@ -181,6 +194,19 @@ try {
   );
   console.log(result.text);
   if (result.failures > 0) problems.push(`场景断言失败 ${result.failures} 条`);
+
+  // 新局从黑场淡入：开局的那一下先是全黑，隔两帧开始淡出（把开头卡的重帧藏在黑场后面）
+  const fade = await page.evaluate(async () => {
+    const nb = window.__neonbay;
+    nb.game.enterTitle();
+    nb.newGame();
+    const node = document.getElementById('fade');
+    const atStart = node.style.opacity;
+    for (let i = 0; i < 3; i++) await new Promise((r) => requestAnimationFrame(r));
+    return { atStart, later: getComputedStyle(node).opacity };
+  });
+  if (fade.atStart !== '1' || fade.later !== '0') problems.push(`开局黑场不对：开局时透明度 ${fade.atStart}，三帧后 ${fade.later}（应为 1 → 0）`);
+  else console.log('开局黑场：开局时全黑，两帧后开始淡出 —— ok');
 
   // 真实的动画帧：步行与驾车、白天与夜间，再加一组 4 星通缉的高负载
   console.log(headed ? '实测帧率（显示窗口）：' : '帧率（无头窗口，仅供参考）：');

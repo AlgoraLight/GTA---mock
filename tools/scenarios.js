@@ -102,6 +102,8 @@
         nb.newGame();
         run(1 / 60);
         check(g.mode === 'playing', '进入游玩状态');
+        // 黑场要等真实的动画帧才开始淡出，只推进仿真的 run() 不会让它变化
+        check(document.getElementById('fade').style.opacity === '1', '开局先切到黑场');
         const state = nb.state();
         check(state.vehicles.traffic >= 20, '开局车流已填满（' + state.vehicles.traffic + ' 辆在行驶）');
         check(state.vehicles.parked >= 10, '周围有停放的车（' + state.vehicles.parked + ' 辆）');
@@ -343,8 +345,43 @@
         run(0.4);
         check(m.completed.has('pest-control') && g.player.money === 1700, '清场完成：任务通过、奖励 $700');
         nb.setWanted(0);
+        run(0.3);
+
         s = startMission('clubSol');
-        check(s.started === 'rat-run', '开始第四个任务：捉内鬼');
+        check(s.started === 'bank-job', '开始第四个任务：银行大劫案');
+        const getaway = w.vehicles.find((v) => v.controller === 'mission' && v.spec.id === 'sedan');
+        check(!!getaway, '俱乐部门口停着接应用的黑色轿车');
+        nb.teleport(getaway.pos.x + 2.2, getaway.pos.z);
+        run(0.2);
+        tap('KeyF');
+        run(0.3);
+        check(g.player.vehicle === getaway, '坐上接应的车');
+        const bank = place('bank');
+        nb.teleport(bank.x, bank.z + 3);
+        run(0.5);
+        check(g.police.stars === 3 && m.objective.includes('等同伙'), '停到银行门口：警铃响到 3 星，等同伙出来' + '：' + m.objective);
+        check(m.blips.length === 2, '雷达上标出两个同伙（' + m.blips.length + ' 个）');
+        let boardedAt = -1;
+        for (let t = 0.5; t <= 15; t += 0.5) {
+          run(0.5);
+          if (getaway.passengers.slice(1).filter(Boolean).length === 2) {
+            boardedAt = t;
+            break;
+          }
+        }
+        check(boardedAt >= 0, '同伙从银行跑到车上坐下' + (boardedAt >= 0 ? '（' + boardedAt + ' 秒）' : ''));
+        check(m.objective.includes('甩掉'), '两人上车后目标变为甩掉通缉：' + m.objective);
+        nb.setWanted(0);
+        run(0.4);
+        nb.teleport(lockup.x, lockup.z + 5);
+        run(0.6);
+        check(m.completed.has('bank-job') && g.player.money === 4200, '开回仓库：任务通过、奖励 $2500');
+        check(getaway.passengers.slice(1).every((p) => p === null), '任务结束后同伙下车散场');
+        tap('KeyF');
+        run(0.3);
+
+        s = startMission('clubSol');
+        check(s.started === 'rat-run', '开始第五个任务：捉内鬼');
         const rat = w.vehicles.find((v) => v.fleeing);
         check(!!rat && !!rat.driver, '内鬼开车逃跑');
         const d0 = distanceToPlayer(rat.pos.x, rat.pos.z);
@@ -352,7 +389,31 @@
         check(w.vehicles.includes(rat) && distanceToPlayer(rat.pos.x, rat.pos.z) > d0, '逃跑车沿路网越开越远，且不被回收');
         kill(rat.driver);
         run(0.4);
-        check(m.completed.has('rat-run') && g.player.money === 3200, '拦下内鬼：任务通过、奖励 $1500');
+        check(m.completed.has('rat-run') && g.player.money === 5700, '拦下内鬼：任务通过、奖励 $1500');
+
+        s = startMission('clubSol');
+        check(s.started === 'port-raid', '开始第六个任务：港口突袭');
+        nb.teleport(-30, 324);
+        run(0.5);
+        const keepers = w.actors.filter((x) => x.role === 'gang' && x.gang === '' && x.alive);
+        check(keepers.length === 8 && m.objective.includes('消灭'), '到达堆场：刷新 8 名看守（' + keepers.length + ' 个）');
+        const truck = w.vehicles.find((v) => v.controller === 'mission' && v.spec.id === 'pickup');
+        check(!!truck, '堆场里停着运载军火的皮卡');
+        for (const c of keepers) kill(c);
+        run(0.4);
+        nb.teleport(truck.pos.x + 2.2, truck.pos.z);
+        run(0.2);
+        tap('KeyF');
+        run(0.3);
+        check(g.player.vehicle === truck && g.police.stars === 3 && m.objective.includes('甩开'), '抢到皮卡：3 星通缉，目标变为甩开追兵：' + m.objective);
+        nb.setWanted(0);
+        run(0.4);
+        nb.teleport(dex.x + 4, dex.z + 4);
+        run(0.6);
+        check(m.completed.has('port-raid') && g.player.money === 8700 && g.player.weapons.rifle.owned, '送回修车厂：任务通过、奖励 $3000，拿到步枪');
+        tap('KeyF');
+        run(0.3);
+
         s = startMission('clubSol');
         check(s.started === 'last-call' && g.player.weapons.smg.owned, '开始最终任务：最后的通话，并拿到冲锋枪');
         nb.teleport(place('clubCuervo').x, place('clubCuervo').z + 6);
@@ -364,8 +425,243 @@
         check(g.police.stars === 4 && m.objective.includes('甩掉'), '得手后被 4 星通缉：' + m.objective);
         nb.setWanted(0);
         run(0.4);
-        check(m.completed.size === 5 && g.player.money === 13200, '甩掉警察：最终任务通过、奖励 $10000');
+        check(m.completed.size === 7 && g.player.money === 18700, '甩掉警察：最终任务通过、奖励 $10000');
         check(m.available === null, '任务链全部完成');
+      });
+    },
+
+    sideActivities() {
+      withGame('支线活动', () => {
+        const side = g.activities.side;
+        // 屏幕上的文字是在 draw() 的末尾写的，只推进仿真的 run() 不会更新：读之前画一帧
+        const screen = () => {
+          g.draw(1 / 60);
+          return { objective: document.getElementById('objective').textContent, timer: document.getElementById('timer') };
+        };
+        nb.newGame();
+        run(2);
+
+        // 出租车任务：连续接送五单。乘客在几百米外等车，不能被行人系统回收
+        const money0 = g.player.money;
+        const taxiId = nb.spawnVehicle('taxi', 0, 3);
+        const taxi = w.vehicles.find((v) => v.id === taxiId);
+        nb.teleport(taxi.pos.x + 2.2, taxi.pos.z);
+        run(0.2);
+        tap('KeyF');
+        run(0.3);
+        check(g.player.vehicle === taxi && g.activities.prompt().includes('出租车任务'), '坐上出租车后提示可以开始出租车任务');
+        tap('KeyE');
+        run(1.5);
+        check(!!side.fare && w.actors.includes(side.fare?.passenger), '开始出租车任务：远处有乘客在等车，没有被回收');
+        const first = screen();
+        check(first.objective.includes('去接乘客'), '目标文字显示在屏幕上：' + first.objective);
+        check(first.timer.style.display !== 'none' && /^\d+:\d\d$/.test(first.timer.textContent), '显示倒计时：' + first.timer.textContent);
+        const boarding = [];
+        for (let n = 0; n < 5 && side.fare; n++) {
+          const passenger = side.fare.passenger;
+          nb.teleport(passenger.pos.x + 4, passenger.pos.z);
+          let at = -1;
+          for (let t = 0.5; t <= 12; t += 0.5) {
+            run(0.5);
+            if (passenger.vehicle === taxi) {
+              at = t;
+              break;
+            }
+          }
+          if (at < 0) break;
+          boarding.push(at);
+          const drop = side.fare;
+          if (!drop || drop.stage !== 'dropoff') break;
+          nb.teleport(drop.x + 4, drop.z);
+          run(0.6);
+          if (passenger.vehicle) break;
+        }
+        check(side.fare === null && boarding.length === 5, '连续五单：乘客上车、到目的地下车（上车用时 ' + boarding.join('、') + ' 秒）');
+        check(g.player.money > money0 + 400, '车费与整轮奖金到账：$' + money0 + ' → $' + g.player.money);
+        check(document.getElementById('big-main').textContent === '出租车任务', '整轮完成时显示大字：' + document.getElementById('big-main').textContent);
+        tap('KeyE');
+        run(0.3);
+        check(!!side.fare, '可以再次开始出租车任务');
+        tap('KeyF');
+        run(0.3);
+        check(side.fare === null && !screen().objective.includes('出租车'), '中途下车：出租车任务结束，目标文字撤掉');
+
+        // 暴走挑战：成功一次，再超时失败一次
+        const spot = side.spots[0];
+        nb.teleport(spot.x, spot.z);
+        run(0.3);
+        check(g.activities.prompt().includes('暴走挑战'), '帮派地盘上提示可以开始暴走挑战');
+        check(side.blips.filter((b) => b.color === '#ff7a3c').length === 3, '三处暴走挑战都标在雷达上');
+        tap('KeyE');
+        run(0.3);
+        check(!!side.rampage && g.player.weapon === 'smg', '开始暴走挑战：拿到并端起冲锋枪');
+        const rage = screen();
+        check(rage.objective.includes('干掉 12 名'), '目标文字：' + rage.objective);
+        check(rage.timer.style.display !== 'none', '显示倒计时：' + rage.timer.textContent);
+        run(4);
+        check(side.rampage.spawned.filter((a) => a.alive).length >= 2, '对手不断出现（' + side.rampage.spawned.length + ' 个）');
+        let before = g.player.money;
+        let guard = 0;
+        while (side.rampage && guard++ < 60) {
+          g.player.actor.health = g.player.actor.maxHealth;
+          nb.setWanted(0);
+          for (const member of [...side.rampage.spawned]) if (member.alive) kill(member);
+          run(0.5);
+        }
+        check(!side.rampage && side.rampageDone.has(0), '消灭足够多的对手：挑战完成');
+        check(g.player.money === before + 600, '奖金到账：$' + before + ' → $' + g.player.money);
+        check(document.getElementById('big-main').textContent === '暴走挑战', '完成时显示大字：' + document.getElementById('big-main').textContent);
+        check(side.blips.filter((b) => b.color === '#ff7a3c').length === 2, '做过的地点不再标出');
+        nb.setWanted(0);
+        const second = side.spots[1];
+        nb.teleport(second.x, second.z);
+        run(0.3);
+        tap('KeyE');
+        run(0.3);
+        check(!!side.rampage && g.player.weapon === 'shotgun', '第二处暴走挑战：霰弹枪');
+        for (let i = 0; i < 170 && side.rampage; i++) {
+          g.player.actor.health = g.player.actor.maxHealth;
+          nb.setWanted(0);
+          run(0.5);
+        }
+        check(!side.rampage && !side.rampageDone.has(1), '时间到了：挑战失败，这一处可以重来');
+        for (const member of w.actors.filter((x) => x.role === 'gang' && x.gang === '')) member.remove = true;
+        run(0.2);
+
+        // 特技坡道：从南边冲上公园里那条坡道，飞过湖面
+        nb.newGame();
+        run(1);
+        const ramp = g.city.ramps.find((r) => r.id === 1);
+        const car = w.spawnVehicle('sports', ramp.x, ramp.z + 45, 0);
+        nb.teleport(car.pos.x + 2.2, car.pos.z);
+        run(0.2);
+        tap('KeyF');
+        run(0.3);
+        check(g.player.vehicle === car, '在坡道正南 45 米坐上车');
+        nb.key('KeyW', true);
+        let airtime = 0;
+        let flying = false;
+        for (let i = 0; i < 60 * 9; i++) {
+          run(1 / 60);
+          if (car.airborne) {
+            airtime += 1 / 60;
+            flying = true;
+          } else if (flying) break;
+        }
+        nb.key('KeyW', false);
+        run(0.2);
+        check(flying && airtime > 0.45, '冲出坡道顶端、飞越湖面（腾空 ' + airtime.toFixed(2) + ' 秒）');
+        check(!car.inWater && !car.wrecked, '落在对岸，车还能开');
+        check(side.stuntDone.has(1) && g.player.money === 550, '落地后记为完成这条坡道，首次飞跃有奖励 $300');
+        // 坡道一落地就自动存档；读档后做过的记录还在
+        const saved = JSON.parse(localStorage.getItem('neon-bay-save'));
+        check(saved && saved.stunts.includes(1) && saved.rampages.length === 0, '做过的坡道写进了存档：' + JSON.stringify({ rampages: saved && saved.rampages, stunts: saved && saved.stunts }));
+        g.enterTitle();
+        g.continueGame();
+        run(0.5);
+        check(g.mode === 'playing' && side.stuntDone.has(1) && g.player.money === 550, '读档后做过的坡道还在');
+        g.enterTitle();
+      });
+    },
+
+    settings() {
+      withGame('设置与路径点', () => {
+        nb.newGame();
+        run(0.5);
+        const keyEvent = (code) => window.dispatchEvent(new KeyboardEvent('keydown', { code }));
+        const id = (name) => document.getElementById(name);
+        const stored = () => JSON.parse(localStorage.getItem('neon-bay-settings') || '{}');
+        const original = { ...g.settings };
+        const drag = (key, value) => {
+          const slider = id('set-' + key);
+          slider.value = String(value);
+          slider.dispatchEvent(new Event('input'));
+        };
+        // 改过的设置要复原：灵敏度、反转留在那里，后面场景里走位与视角的断言就不准了
+        const restore = () => {
+          drag('sensitivity', original.sensitivity);
+          drag('volumeSfx', original.volumeSfx);
+          if (g.player.camera.invertY !== original.invertY) id('btn-set-invert').click();
+        };
+
+        try {
+          tap('Escape');
+          run(0.1);
+          id('btn-pause-settings').click();
+          check(g.mode === 'settings' && id('settings').classList.contains('on') && !id('pause').classList.contains('on'), '暂停菜单里打开设置，暂停面板收起');
+          drag('sensitivity', 1.5);
+          check(g.settings.sensitivity === 1.5 && g.player.camera.sensitivity === 1.5 && stored().sensitivity === 1.5, '灵敏度：拖动滑杆立刻生效，并存进浏览器');
+          check(id('out-sensitivity').textContent !== '', '滑杆旁边显示当前数值：' + id('out-sensitivity').textContent);
+          drag('volumeSfx', 0.5);
+          check(g.settings.volumeSfx === 0.5 && stored().volumeSfx === 0.5, '音效音量：' + id('out-volumeSfx').textContent);
+          id('btn-set-invert').click();
+          check(g.player.camera.invertY === true && id('btn-set-invert').textContent === '开', 'Y 轴反转：开关立刻生效');
+          keyEvent('Escape');
+          check(g.mode === 'paused' && id('pause').classList.contains('on'), 'Esc 关闭设置，回到暂停菜单');
+          keyEvent('Escape');
+          run(0.2);
+          check(g.mode === 'playing', '继续游戏');
+        } finally {
+          restore();
+        }
+
+        // 路径点与沿路网算出来的路线
+        g.setWaypoint(-40.5, -82.8);
+        check(!!g.waypoint && g.route.length >= 3, '设路径点之后沿路网算出路线（' + g.route.length + ' 个点）');
+        let backtracks = 0;
+        for (let i = 2; i < g.route.length; i++) {
+          const [ax, az] = g.route[i - 2];
+          const [bx, bz] = g.route[i - 1];
+          const [cx, cz] = g.route[i];
+          if ((bx - ax) * (cx - bx) + (bz - az) * (cz - bz) < -0.5 * Math.hypot(bx - ax, bz - az) * Math.hypot(cx - bx, cz - bz)) backtracks++;
+        }
+        check(backtracks === 0, '路线没有往回折的路段');
+        g.draw(1 / 60);
+        check(id('btn-clear-waypoint').style.display !== 'none', '出现「清除路径点」按钮');
+        g.setWaypoint(-40, -83);
+        check(g.waypoint === null && g.route.length === 0, '在路径点旁边再设一次是取消');
+        g.setWaypoint(-40.5, -82.8);
+        id('btn-clear-waypoint').click();
+        check(g.waypoint === null && id('btn-clear-waypoint').style.display === 'none', '「清除路径点」按钮');
+
+        // 全图上点一下
+        tap('KeyM');
+        run(0.1);
+        g.draw(1 / 60);
+        const canvas = id('mapcanvas');
+        const rect = canvas.getBoundingClientRect();
+        const click = (fx, fy) => canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + rect.width * fx, clientY: rect.top + rect.height * fy, bubbles: true }));
+        check(g.mode === 'map' && rect.width > 100, 'M 打开全图');
+        click(0.7, 0.5);
+        const picked = g.waypoint;
+        check(!!picked && Number.isFinite(picked.x) && g.route.length >= 2, '点全图设路径点：(' + Math.round(picked && picked.x) + ', ' + Math.round(picked && picked.z) + '）');
+        click(0.7, 0.5);
+        check(g.waypoint === null, '在同一个地方再点一次是取消');
+        click(0.3, 0.3);
+        check(!!picked && !!g.waypoint && Math.hypot(g.waypoint.x - picked.x, g.waypoint.z - picked.z) > 25, '点别处是换一个路径点');
+        keyEvent('Escape');
+        run(0.1);
+        check(g.mode === 'playing' && !!g.waypoint, '关掉全图后路径点还在');
+
+        // 走到跟前自动清除：挑离安全屋最近的一个路口，那里一定站得下人
+        const home = place('safehouse');
+        let node = null;
+        for (const candidate of g.city.roadNetwork.nodes) {
+          const distance = Math.hypot(candidate.x - home.x, candidate.z - home.z);
+          if (distance > 30 && distance < 120 && (!node || distance < Math.hypot(node.x - home.x, node.z - home.z))) node = candidate;
+        }
+        g.setWaypoint(node.x, node.z);
+        check(!!node && !!g.waypoint && Math.hypot(g.route[g.route.length - 1][0] - node.x, g.route[g.route.length - 1][1] - node.z) < 0.01, '路线的终点落在路径点上');
+        nb.teleport(node.x + 5, node.z);
+        run(0.2);
+        check(g.waypoint === null, '走到路径点跟前，路径点自动清除');
+
+        // 标题画面里也有设置
+        g.enterTitle();
+        id('btn-settings').click();
+        check(g.mode === 'settings' && id('settings').classList.contains('on') && id('title').classList.contains('quiet'), '标题画面里打开设置，标志与菜单不露出来');
+        id('btn-settings-back').click();
+        check(g.mode === 'title' && !id('title').classList.contains('quiet'), '「返回」回到标题画面');
       });
     },
 
@@ -605,21 +901,28 @@
         check(!w.actors.some((x) => Number.isNaN(x.pos.x) || Number.isNaN(x.pos.z)), '没有角色的坐标变成 NaN');
         check(w.vehicles.length <= 150, '车辆总数有上限（' + w.vehicles.length + '）');
 
-        // 在一个行人正前方横一辆停着的车：他要从旁边绕过去，不能顶着车一直不动
+        // 在一个行人正前方横一辆停着的车：他要从旁边绕过去，不能顶着车一直不动。
+        // 只挑走在开阔人行道上、离玩家不到 110 米的行人：更远的行人走不了多远就会被回收，
+        // 挡路的位置附近已经有车、或者正朝玩家走过去的，绕行会受别的东西干扰，都不算数
         let walker = null;
         let blocker = null;
-        for (const ped of peds) {
-          if (ped.state !== 'walk' || ped.vehicle) continue;
+        for (const ped of w.actors) {
+          if (ped.role !== 'ped' || ped.state !== 'walk' || ped.vehicle || ped.remove) continue;
           const node = g.city.pedGraph.nodes[ped.node];
+          if (!node) continue;
           const dx = node.x - ped.pos.x;
           const dz = node.z - ped.pos.z;
           const length = Math.hypot(dx, dz);
           if (length < 14) continue;
+          if (Math.hypot(ped.pos.x - w.player.pos.x, ped.pos.z - w.player.pos.z) > 110) continue;
+          if (Math.abs(w.groundAt(ped.pos.x, ped.pos.z) - w.groundAt(node.x, node.z)) > 0.01) continue;
           const nx = dx / length;
           const nz = dz / length;
           const x = ped.pos.x + nx * 2.4;
           const z = ped.pos.z + nz * 2.4;
           if (w.isBlocked(x, w.groundAt(x, z), z, 3)) continue;
+          if (w.vehicles.some((v) => Math.hypot(v.pos.x - x, v.pos.z - z) < 9)) continue;
+          if (Math.hypot(w.player.pos.x - (ped.pos.x + nx * 4), w.player.pos.z - (ped.pos.z + nz * 4)) < 4) continue;
           // 车身横在行人的去路上：车头指向行人的右侧
           blocker = w.spawnVehicle('sedan', x, z, Math.atan2(nz, -nx));
           walker = ped;
@@ -627,16 +930,25 @@
         }
         if (walker) {
           const start = [walker.pos.x, walker.pos.z];
+          // 失败时把轨迹一起打出来：每半秒离起点的直线距离与状态
+          const trace = [];
+          const limit = 12;
           let passed = -1;
-          for (let t = 0.5; t <= 10; t += 0.5) {
+          for (let t = 0.5; t <= limit; t += 0.5) {
             run(0.5);
-            if (Math.hypot(walker.pos.x - start[0], walker.pos.z - start[1]) > 5) {
+            const moved = Math.hypot(walker.pos.x - start[0], walker.pos.z - start[1]);
+            if (moved > 5) {
               passed = t;
               break;
             }
+            trace.push(t.toFixed(1) + 's ' + moved.toFixed(1) + 'm ' + walker.state);
           }
           const travelled = Math.hypot(walker.pos.x - start[0], walker.pos.z - start[1]);
-          check(passed >= 0, '行人绕得开横在路上的车' + (passed >= 0 ? '（' + passed + ' 秒走出 5 米）' : '（10 秒只走了 ' + travelled.toFixed(1) + ' 米，状态 ' + walker.state + '）'));
+          check(
+            passed >= 0,
+            '行人绕得开横在路上的车' +
+              (passed >= 0 ? '（' + passed + ' 秒走出 5 米）' : '（' + limit + ' 秒只走了 ' + travelled.toFixed(1) + ' 米，状态 ' + walker.state + '；轨迹 ' + trace.join('，') + '）'),
+          );
           check(Math.abs(blocker.speed) < 0.5 && blocker.controller === 'none', '挡路的车没有被行人推动');
         } else check(false, '找到可以挡路的行人');
       });

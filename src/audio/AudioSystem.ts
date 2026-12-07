@@ -3,8 +3,9 @@ import type { FxEvent } from '@/World';
 /**
  * 音频：全部用 Web Audio 实时合成，不带任何音频文件。
  * 一次性音效（枪声、撞击、爆炸、喇叭）由特效事件触发，按距离衰减并按方位做左右声像；
- * 引擎、轮胎打滑、警笛是持续发声体，由游戏每帧更新参数。
- * 浏览器要求音频上下文在用户的第一次交互之后才能启动，所以进入游戏时先调用 unlock()。
+ * 引擎、轮胎打滑、警笛、直升机旋翼是持续发声体，由游戏每帧更新参数。
+ * 浏览器要求音频上下文在用户的第一次交互之后才能启动：页面加载后先调用 prepare() 把上下文和发声链路建好，
+ * 进入游戏时再调用 unlock() 启动。
  */
 
 interface Continuous {
@@ -20,14 +21,15 @@ export class AudioSystem {
   private engine: ({ osc: OscillatorNode; sub: OscillatorNode; filter: BiquadFilterNode } & Continuous) | null = null;
   private skid: ({ filter: BiquadFilterNode } & Continuous) | null = null;
   private siren: ({ osc: OscillatorNode } & Continuous) | null = null;
+  private rotor: Continuous | null = null;
   private volumes = { master: 0.8, sfx: 1, music: 0.5 };
 
-  /** 在用户的第一次交互之后调用；重复调用无害 */
-  unlock(): void {
-    if (this.ctx) {
-      if (this.ctx.state === 'suspended') void this.ctx.resume();
-      return;
-    }
+  /**
+   * 创建音频上下文与常驻的发声链路。页面加载后就调用：创建上下文要上百毫秒，
+   * 留到开局时做会让「开始新游戏」卡一下。没有用户交互时上下文处于挂起状态，不出声。
+   */
+  prepare(): void {
+    if (this.ctx) return;
     try {
       const context = new AudioContext();
       this.ctx = context;
@@ -95,9 +97,32 @@ export class AudioSystem {
       lfo.start();
       sirenLoop.src.stop();
       this.siren = { osc: sirenOsc, gain: sirenLoop.gain, panner: sirenLoop.panner };
+
+      // 旋翼：滤掉高频的噪声，再被每秒十几次的正弦波调制成一阵一阵的「噗噗」声
+      const rotorLoop = loop();
+      const rotorFilter = context.createBiquadFilter();
+      rotorFilter.type = 'lowpass';
+      rotorFilter.frequency.value = 420;
+      const chop = context.createGain();
+      chop.gain.value = 0.5;
+      const blade = context.createOscillator();
+      blade.frequency.value = 12.5;
+      const bladeDepth = context.createGain();
+      bladeDepth.gain.value = 0.5;
+      blade.connect(bladeDepth).connect(chop.gain);
+      rotorLoop.src.connect(rotorFilter).connect(chop).connect(rotorLoop.gain);
+      blade.start();
+      rotorLoop.src.stop();
+      this.rotor = { gain: rotorLoop.gain, panner: rotorLoop.panner };
     } catch {
       this.ctx = null;
     }
+  }
+
+  /** 在用户的第一次交互之后调用；重复调用无害 */
+  unlock(): void {
+    this.prepare();
+    if (this.ctx && this.ctx.state === 'suspended') void this.ctx.resume();
   }
 
   setVolumes(master: number, sfx: number, music: number): void {
@@ -265,6 +290,19 @@ export class AudioSystem {
     const { gain, pan } = this.spatial(x, z, lx, lz, lyaw, 170);
     this.siren.gain.gain.setTargetAtTime(gain * 0.13, this.ctx.currentTime, 0.1);
     this.siren.panner.pan.setTargetAtTime(pan, this.ctx.currentTime, 0.1);
+  }
+
+  /** 直升机旋翼：直升机的位置，null 表示现在没有直升机 */
+  setRotor(x: number | null, z: number, lx: number, lz: number, lyaw: number): void {
+    if (!this.ctx || !this.rotor) return;
+    const now = this.ctx.currentTime;
+    if (x === null) {
+      this.rotor.gain.gain.setTargetAtTime(0, now, 0.25);
+      return;
+    }
+    const { gain, pan } = this.spatial(x, z, lx, lz, lyaw, 280);
+    this.rotor.gain.gain.setTargetAtTime(gain * 0.22, now, 0.15);
+    this.rotor.panner.pan.setTargetAtTime(pan, now, 0.15);
   }
 
   suspend(): void {

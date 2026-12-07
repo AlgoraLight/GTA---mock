@@ -59,10 +59,10 @@ export function buildBuildings(city: CityData, material: THREE.Material): THREE.
     for (const box of building.boxes) {
       tint.setHex(box.color);
       for (let k = 0; k < vertsPerBox; k++, v++) {
-        // 单位盒子的 x、z 在 ±0.5 之间，y 在 0–1 之间（底面为 0）
-        const lx = (source.getX(k) - 0.5) * box.sx;
+        // 单位盒子的 x、z 在 ±0.5 之间，y 在 0–1 之间（底面为 0）；数据的 (x, z) 是底面中心
+        const lx = source.getX(k) * box.sx;
         const ly = source.getY(k) * box.sy;
-        const lz = (source.getZ(k) - 0.5) * box.sz;
+        const lz = source.getZ(k) * box.sz;
         positions[v * 3] = box.x + lx;
         positions[v * 3 + 1] = box.y + ly;
         positions[v * 3 + 2] = box.z + lz;

@@ -17,7 +17,6 @@ export type Action =
   | 'pause'
   | 'help'
   | 'quicksave'
-  | 'camera'
   | 'confirm'
   | 'cancel';
 
@@ -27,9 +26,8 @@ export const MOUSE_MIDDLE = 'Mouse1';
 export const MOUSE_RIGHT = 'Mouse2';
 
 /**
- * action → 触发它的 KeyboardEvent.code 列表。
- * 操作说明界面也读这张表，改键只改这里。
- * 载具内 Space 复用为手刹，R 复用为切换电台，H 复用为喇叭。
+ * action → 触发它的 KeyboardEvent.code 列表。载具内 Space 复用为手刹。
+ * 改键只改这里；操作说明是一段写死的文字（ui/HUD.ts 的 CONTROLS），要一起改。
  */
 export const BINDINGS: Record<Action, readonly string[]> = {
   forward: ['KeyW', 'ArrowUp'],
@@ -48,7 +46,6 @@ export const BINDINGS: Record<Action, readonly string[]> = {
   pause: ['Escape'],
   help: ['Slash'],
   quicksave: ['F5'],
-  camera: ['KeyC'],
   confirm: ['Enter', 'NumpadEnter'],
   cancel: ['Backspace'],
 };

@@ -17,6 +17,8 @@ interface SkyKey {
   hemiSky: number;
   hemiGround: number;
   hemi: number;
+  /** 画面曝光（色调映射前的整体倍率） */
+  exposure: number;
   skyTint: number;
   groundTint: number;
   waterDeep: number;
@@ -27,9 +29,12 @@ const NIGHT: Omit<SkyKey, 'hour'> = {
   zenith: 0x070b1a,
   horizon: 0x1a2544,
   fog: 0x0f1728,
-  hemiSky: 0x2a3a66,
-  hemiGround: 0x0c0e15,
-  hemi: 0.95,
+  hemiSky: 0x4d62a0,
+  hemiGround: 0x1e2432,
+  // 夜里的环境光与曝光都要比白天「更亮」才看得见东西：色调映射会把很暗的颜色直接压成纯黑，
+  // 环境光压得太低的话立面和路面就只剩窗灯。再往上加，楼体会被冲淡，窗灯和霓虹就显不出来了
+  hemi: 1.7,
+  exposure: 2.2,
   skyTint: 0x2c3d6b,
   groundTint: 0x0c0f16,
   waterDeep: 0x071b29,
@@ -40,13 +45,13 @@ const NIGHT: Omit<SkyKey, 'hour'> = {
 const KEYS: SkyKey[] = [
   { hour: 0, ...NIGHT },
   { hour: 4.8, ...NIGHT },
-  { hour: 6.2, zenith: 0x3a5396, horizon: 0xf7b98c, fog: 0xdcb6a8, hemiSky: 0x8a9cc8, hemiGround: 0x5c4c46, hemi: 1.15, skyTint: 0xb59aa8, groundTint: 0x4a4038, waterDeep: 0x16405c, waterShallow: 0x3a7f8c },
-  { hour: 7.8, zenith: 0x3a86dc, horizon: 0xd9e9f4, fog: 0xd1e1ec, hemiSky: 0xbddaf6, hemiGround: 0x7f7668, hemi: 1.4, skyTint: 0xa9d2f2, groundTint: 0x62645f, waterDeep: 0x0f5576, waterShallow: 0x2fb0b4 },
-  { hour: 12, zenith: 0x2a7ae2, horizon: 0xcde9f8, fog: 0xcfe4f0, hemiSky: 0xc6e3fc, hemiGround: 0x8c8373, hemi: 1.5, skyTint: 0xa8d4f6, groundTint: 0x676962, waterDeep: 0x0d5a80, waterShallow: 0x33b6b6 },
-  { hour: 16.5, zenith: 0x3279d2, horizon: 0xe6dcc4, fog: 0xe6dac5, hemiSky: 0xcadcec, hemiGround: 0x91816a, hemi: 1.35, skyTint: 0xb0cbe6, groundTint: 0x6c665c, waterDeep: 0x0e5273, waterShallow: 0x2ea6ab },
-  { hour: 18, zenith: 0x4866b4, horizon: 0xffb473, fog: 0xf3c09a, hemiSky: 0xcdb8d8, hemiGround: 0x7c604e, hemi: 1.2, skyTint: 0xd8a8b0, groundTint: 0x5c4a40, waterDeep: 0x15466a, waterShallow: 0x3a8f9c },
-  { hour: 18.8, zenith: 0x3c4290, horizon: 0xff7d5c, fog: 0xd98b86, hemiSky: 0xab88ba, hemiGround: 0x5c4444, hemi: 1.05, skyTint: 0xc07a98, groundTint: 0x3a2c34, waterDeep: 0x123457, waterShallow: 0x3a7090 },
-  { hour: 19.8, zenith: 0x1c2459, horizon: 0xd8658e, fog: 0x6f5b88, hemiSky: 0x5e5c98, hemiGround: 0x261d2e, hemi: 1.0, skyTint: 0x5a4a86, groundTint: 0x1a1620, waterDeep: 0x0b2440, waterShallow: 0x225a70 },
+  { hour: 6.2, zenith: 0x3a5396, horizon: 0xf7b98c, fog: 0xdcb6a8, hemiSky: 0x8a9cc8, hemiGround: 0x5c4c46, hemi: 1.15, exposure: 1.1, skyTint: 0xb59aa8, groundTint: 0x4a4038, waterDeep: 0x16405c, waterShallow: 0x3a7f8c },
+  { hour: 7.8, zenith: 0x3a86dc, horizon: 0xd9e9f4, fog: 0xd1e1ec, hemiSky: 0xbddaf6, hemiGround: 0x7f7668, hemi: 1.4, exposure: 1.0, skyTint: 0xa9d2f2, groundTint: 0x62645f, waterDeep: 0x0f5576, waterShallow: 0x2fb0b4 },
+  { hour: 12, zenith: 0x2a7ae2, horizon: 0xcde9f8, fog: 0xcfe4f0, hemiSky: 0xc6e3fc, hemiGround: 0x8c8373, hemi: 1.5, exposure: 1.0, skyTint: 0xa8d4f6, groundTint: 0x676962, waterDeep: 0x0d5a80, waterShallow: 0x33b6b6 },
+  { hour: 16.5, zenith: 0x3279d2, horizon: 0xe6dcc4, fog: 0xe6dac5, hemiSky: 0xcadcec, hemiGround: 0x91816a, hemi: 1.35, exposure: 1.0, skyTint: 0xb0cbe6, groundTint: 0x6c665c, waterDeep: 0x0e5273, waterShallow: 0x2ea6ab },
+  { hour: 18, zenith: 0x4866b4, horizon: 0xffb473, fog: 0xf3c09a, hemiSky: 0xcdb8d8, hemiGround: 0x7c604e, hemi: 1.2, exposure: 1.0, skyTint: 0xd8a8b0, groundTint: 0x5c4a40, waterDeep: 0x15466a, waterShallow: 0x3a8f9c },
+  { hour: 18.8, zenith: 0x3c4290, horizon: 0xff7d5c, fog: 0xd98b86, hemiSky: 0xab88ba, hemiGround: 0x5c4444, hemi: 1.05, exposure: 1.0, skyTint: 0xc07a98, groundTint: 0x3a2c34, waterDeep: 0x123457, waterShallow: 0x3a7090 },
+  { hour: 19.8, zenith: 0x1c2459, horizon: 0xd8658e, fog: 0x6f5b88, hemiSky: 0x5e5c98, hemiGround: 0x261d2e, hemi: 1.0, exposure: 1.45, skyTint: 0x5a4a86, groundTint: 0x1a1620, waterDeep: 0x0b2440, waterShallow: 0x225a70 },
   { hour: 21.2, ...NIGHT },
   { hour: 24, ...NIGHT },
 ];
@@ -74,7 +79,7 @@ export class DayNight {
   /** 主光方向（指向光源）：白天是太阳、夜里是月亮，两者之间连续过渡 */
   readonly keyDir = new THREE.Vector3(0, 1, 0);
   /** 当前时刻插值出的调色板（十六进制颜色为 sRGB） */
-  readonly key: SkyKey = { hour: 0, zenith: 0, horizon: 0, fog: 0, hemiSky: 0, hemiGround: 0, hemi: 1, skyTint: 0, groundTint: 0, waterDeep: 0, waterShallow: 0 };
+  readonly key: SkyKey = { hour: 0, zenith: 0, horizon: 0, fog: 0, hemiSky: 0, hemiGround: 0, hemi: 1, skyTint: 0, groundTint: 0, exposure: 1, waterDeep: 0, waterShallow: 0 };
 
   /** 推进游戏时间 */
   update(dt: number): void {
@@ -115,6 +120,7 @@ export class DayNight {
     key.waterDeep = blendHex(a.waterDeep, b.waterDeep);
     key.waterShallow = blendHex(a.waterShallow, b.waterShallow);
     key.hemi = lerp(a.hemi, b.hemi, f);
+    key.exposure = lerp(a.exposure, b.exposure, f);
 
     // 太阳从东边升起、向西边落下，轨迹偏南；日出前与日落后高度角为负
     const phase = this.sunPhase();
@@ -148,7 +154,7 @@ export class DayNight {
     lightDir.copy(this.sunDir).multiplyScalar(sunWeight).addScaledVector(this.moonDir, moonWeight).normalize();
     this.keyDir.copy(lightDir);
     keyLight.color.copy(SUN_LOW).lerp(SUN_HIGH, smoothstep(0.02, 0.5, height)).lerp(MOON_COLOR, moonWeight);
-    keyLight.intensity = sunWeight * 2.3 + moonWeight * 0.45;
+    keyLight.intensity = sunWeight * 2.3 + moonWeight * 0.9;
 
     hemi.color.setHex(key.hemiSky);
     hemi.groundColor.setHex(key.hemiGround);
@@ -174,6 +180,6 @@ export class DayNight {
     night.uNight.value = this.night;
     night.uSkyTint.value.setHex(key.skyTint);
     night.uGroundTint.value.setHex(key.groundTint);
-    exposure.value = lerp(1.0, 1.25, this.night);
+    exposure.value = key.exposure;
   }
 }

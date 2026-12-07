@@ -165,13 +165,17 @@ export function stepVehicle(world: World, v: Vehicle, dt: number): void {
 
   const ground = groundHeight(world.city, v.pos.x, v.pos.z);
   if (Number.isNaN(ground)) {
-    // 入水：熄火下沉，车里的人溺水
-    v.inWater = true;
-    v.airborne = false;
-    v.vel.x *= Math.exp(-2.5 * dt);
-    v.vel.z *= Math.exp(-2.5 * dt);
-    v.pos.y = Math.max(v.pos.y - 0.8 * dt, WATER_LEVEL - 1.7);
-    for (const p of v.passengers) if (p) world.drown(p, dt);
+    // 飞在水面上空的车要等落到水面才算入水：否则从坡道上飞越水面时，一探到脚下的水就会悬在半空往下沉
+    const overWater = v.airborne && v.pos.y > WATER_LEVEL + 0.25;
+    v.inWater = !overWater;
+    if (!overWater) {
+      // 入水：熄火下沉，车里的人溺水
+      v.airborne = false;
+      v.vel.x *= Math.exp(-2.5 * dt);
+      v.vel.z *= Math.exp(-2.5 * dt);
+      v.pos.y = Math.max(v.pos.y - 0.8 * dt, WATER_LEVEL - 1.7);
+      for (const p of v.passengers) if (p) world.drown(p, dt);
+    }
   } else {
     v.inWater = false;
     if (v.airborne) {

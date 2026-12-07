@@ -42,8 +42,8 @@ const RANGE: Record<PropType, Range> = {
   mailbox: { near: 130, far: 130 },
   bollard: { near: 110, far: 110 },
 };
-/** 路灯的灯头是亮点，夜里隔很远也看得见 */
-const HEAD_RANGE: Range = { near: 0, far: 650 };
+/** 路灯的灯头是亮点，夜里隔很远也看得见。没有低模，所以整个可见范围都算「近处一层」 */
+const HEAD_RANGE: Range = { near: 650, far: 650 };
 /** 灯头下方的地面光斑铺得很大，只在近处画 */
 const POOL_RANGE: Range = { near: 170, far: 170 };
 
@@ -483,7 +483,7 @@ export class PropView {
   /** 夜间程度 0–1，决定路灯光斑的强度 */
   setNight(night: number): void {
     if (!this.lampPools) return;
-    this.poolMaterial!.opacity = night * 0.5;
+    this.poolMaterial!.opacity = night * 0.62;
     this.lampPools.mesh.visible = night > 0.02;
   }
 

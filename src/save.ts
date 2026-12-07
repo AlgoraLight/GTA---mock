@@ -11,6 +11,9 @@ export interface SaveData {
   packages: number[];
   stats: PlayerStats;
   hour: number;
+  /** 做过的暴走挑战（地点下标）与跃过的特技坡道（坡道编号）；这两项加入之前的存档里没有 */
+  rampages?: number[];
+  stunts?: number[];
 }
 
 export interface Settings {
