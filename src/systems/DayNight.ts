@@ -32,8 +32,8 @@ const NIGHT: Omit<SkyKey, 'hour'> = {
   hemiSky: 0x4d62a0,
   hemiGround: 0x1e2432,
   // 夜里的环境光与曝光都要比白天「更亮」才看得见东西：色调映射会把很暗的颜色直接压成纯黑，
-  // 环境光压得太低的话立面和路面就只剩窗灯。再往上加，楼体会被冲淡，窗灯和霓虹就显不出来了
-  hemi: 1.7,
+  // 环境光压得太低的话立面和路面就只剩窗灯。再往上加，地面会被照得发白像积雪，楼体被冲淡，窗灯、霓虹和路灯光斑都显不出来了
+  hemi: 1.2,
   exposure: 2.2,
   skyTint: 0x2c3d6b,
   groundTint: 0x0c0f16,
@@ -154,7 +154,8 @@ export class DayNight {
     lightDir.copy(this.sunDir).multiplyScalar(sunWeight).addScaledVector(this.moonDir, moonWeight).normalize();
     this.keyDir.copy(lightDir);
     keyLight.color.copy(SUN_LOW).lerp(SUN_HIGH, smoothstep(0.02, 0.5, height)).lerp(MOON_COLOR, moonWeight);
-    keyLight.intensity = sunWeight * 2.3 + moonWeight * 0.9;
+    // 月光只是给夜里定个偏蓝的色调：再亮的话整片路面像被探照灯扫过
+    keyLight.intensity = sunWeight * 2.3 + moonWeight * 0.4;
 
     hemi.color.setHex(key.hemiSky);
     hemi.groundColor.setHex(key.hemiGround);

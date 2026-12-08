@@ -4,7 +4,7 @@ import type { PushOut, StaticBox } from '@/world/Collision';
 import { groundHeight } from '@/world/ground';
 import type { CityData, PropType } from '@/world/types';
 import type { Actor } from './entities/Actor';
-import { Vehicle, collideVehicles, stepVehicle, toVehicleLocal } from './entities/Vehicle';
+import { Vehicle, collideVehicles, driverAtFault, stepVehicle, toVehicleLocal } from './entities/Vehicle';
 
 /**
  * 运行时世界：仿真各方共用的上下文。
@@ -624,8 +624,10 @@ export class World {
       actor.vel.set(vehicle.vel.x * 0.9, 0, vehicle.vel.z * 0.9);
       actor.pos.y += 0.1;
       this.emitFx('hit', actor.pos.x, actor.pos.y + 1, actor.pos.z, 1);
-      this.damageActor(actor, speed * 5 + 8, { player: vehicle.isPlayerDriven, vehicle, silent: true }, 0, 0, 0);
-      if (vehicle.isPlayerDriven) this.crime(this.crimeFor(actor, !actor.alive) + 4);
+      // 车要是玩家自己在开：停着被警车顶走之后撞到人，不记在玩家头上
+      const driving = vehicle.isPlayerDriven && driverAtFault(vehicle);
+      this.damageActor(actor, speed * 5 + 8, { player: driving, vehicle, silent: true }, 0, 0, 0);
+      if (driving) this.crime(this.crimeFor(actor, !actor.alive) + 4);
       // 撞到人只掉一点车速
       vehicle.vel.x *= 0.93;
       vehicle.vel.z *= 0.93;

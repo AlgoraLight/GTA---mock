@@ -241,7 +241,10 @@ export class GeoBatch {
     const nz = ax * by - ay * bx;
     const flip = nx * want[0] + ny * want[1] + nz * want[2] < 0;
     const length = Math.hypot(nx, ny, nz) || 1;
-    const normal: Vec3 = [nx / length, ny / length, nz / length];
+    // 顶点顺序翻转之后面朝向另一边，法线要跟着取反。不取反的话，凡是绕向与期望相反的四边形（地面上铺的矩形全是）
+    // 法线都朝下：太阳照不到，只剩下地面反光，整片地面是黑的
+    const sign = flip ? -1 : 1;
+    const normal: Vec3 = [(sign * nx) / length, (sign * ny) / length, (sign * nz) / length];
 
     let pts = [p0, p1, p2, p3];
     let uvs = [uv0, uv1, uv2, uv3];

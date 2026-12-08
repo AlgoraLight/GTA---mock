@@ -36,7 +36,7 @@ const ROADBLOCK_COOLDOWN = 22;
 const ROADBLOCK_RANGE = 200;
 /** 路障的步警守在车后，玩家进到这个距离内才冲上来；再远一点的时候是站在原地开枪 */
 const ROADBLOCK_HOLD = 30;
-/** 特警防暴车：开到玩家这么近就减速下车；被打爆之后隔这么久再来一辆 */
+/** 特警防暴车：开到玩家这么近就减速下车；上一辆卸完人或者被打爆之后，隔这么久再来一辆 */
 const SWAT_DEPLOY_RANGE = 45;
 const SWAT_COOLDOWN = 14;
 /** 直升机：悬停高度、水平速度上限、绕着玩家慢慢盘旋的半径与角速度 */
@@ -56,6 +56,7 @@ export interface RoadblockPoint {
 /**
  * 给前方设路障找一段合适的路面：玩家 (x, z) 朝 yaw 方向行驶，在正前方 minAhead 到 maxAhead 之间的同一条直路上找，
  * 由远及近。玩家不在路上、行驶方向与道路不平行、前方没有这么长的直路、落点在路口里或者高架桥面上时返回 false。
+ * clear 用来再排除一些候选点：附近有车经过的位置不设卡，换近一点的候选点。
  */
 export function findRoadblockPoint(
   net: World['city']['roadNetwork'],
@@ -66,6 +67,7 @@ export function findRoadblockPoint(
   minAhead: number,
   maxAhead: number,
   out: RoadblockPoint,
+  clear?: (x: number, z: number) => boolean,
 ): boolean {
   const road = { x: 0, z: 0, yaw: 0, axis: 'ns' as 'ns' | 'ew', dist: 0 };
   if (!net.snapToRoad(x, z, road) || road.dist > HALF_ROAD + 1.5) return false;
@@ -89,6 +91,7 @@ export function findRoadblockPoint(
       }
     }
     if (onBridge) continue;
+    if (clear && !clear(road.x, road.z)) continue;
     out.x = road.x;
     out.z = road.z;
     out.d = d;
@@ -187,8 +190,9 @@ export class PoliceSystem {
   private roadblockCooldown = 0;
   /** 路障的步警各自的岗位：守在那里，玩家靠近才出击 */
   private readonly posts = new Map<Actor, { x: number; z: number }>();
-  /** 还在赶路的特警防暴车；下车之后就不归这里管了 */
-  private swatVan: Vehicle | null = null;
+  /** 还在赶路的特警防暴车；卸完人、被打爆或者收队之后为 null。端到端测试要盯着它看特警车有没有被换过，所以是公开的 */
+  swatVan: Vehicle | null = null;
+  /** 离下一辆特警车出动还差多久 */
   private swatCooldown = 0;
   private heliLeaving = false;
   private heliLeaveTime = 0;
@@ -321,6 +325,8 @@ export class PoliceSystem {
       if (vehicle.controller !== 'police' || vehicle.wrecked) continue;
       const distance = Math.hypot(vehicle.pos.x - px, vehicle.pos.z - pz);
       if (this.stars !== 0) {
+        // 特警车不占警车的名额：它总是刚从离玩家最远的地方开过来，算进去的话满员的警力会把它当成多余的警车收走
+        if (vehicle === this.swatVan) continue;
         cars++;
         if (distance > farthestCarDistance) {
           farthestCarDistance = distance;
@@ -332,6 +338,12 @@ export class PoliceSystem {
         this.unload(vehicle);
         this.park(vehicle);
       }
+    }
+    // 上一辆特警车已经不在赶路了——被打爆，或者通缉解除时被当成普通警车收走、停下：从这里开始计冷却，到点再来一辆
+    const van = this.swatVan;
+    if (van && (van.wrecked || van.remove || van.controller !== 'police')) {
+      this.swatVan = null;
+      this.swatCooldown = SWAT_COOLDOWN;
     }
     for (const actor of world.actors) {
       if (actor.role !== 'cop' || !actor.alive) continue;
@@ -355,10 +367,11 @@ export class PoliceSystem {
     if (cops > wantCops && farthestCop && farthestCopDistance > 50) farthestCop.remove = true;
     if (cars < wantCars) this.spawnCar(px, pz, viewYaw, 'police');
     if (cops < wantCops) this.spawnCop(px, pz, viewYaw);
-    // 五星：一辆载着特警的防暴车，打掉之后隔一会儿再补一辆
-    if (this.stars >= 5 && this.swatCooldown <= 0 && (!this.swatVan || this.swatVan.wrecked || this.swatVan.remove)) {
-      this.swatCooldown = SWAT_COOLDOWN;
-      this.swatVan = this.spawnCar(px, pz, viewYaw, 'swat');
+    // 五星：一辆载着特警的防暴车，上一辆卸完人或者被打爆之后隔一会儿再来一辆。
+    // 没找到合适的生成位置就等下一次调度再试，不白白把冷却耗掉
+    if (this.stars >= 5 && this.swatCooldown <= 0 && !this.swatVan) {
+      const spawned = this.spawnCar(px, pz, viewYaw, 'swat');
+      if (spawned) this.swatVan = spawned;
     }
   }
 
@@ -438,14 +451,16 @@ export class PoliceSystem {
     vehicle.stuckTime = Math.abs(vehicle.speed) < 1 && vehicle.throttle > 0.5 ? vehicle.stuckTime + dt : 0;
     vehicle.haltTime = Math.abs(vehicle.speed) < 1.5 ? vehicle.haltTime + dt : 0;
 
-    // 下车步战：开到近处停下；玩家的车停着不动（等灯、抛锚）时也下车来抓人；
+    // 下车步战：开到近处停下；玩家没在开车（等灯、抛锚，或者车是被顶得在滑）时也下车来抓人；
     // 步行的玩家在 45 米内而警车停滞太久（被堵住、贴着墙）同样下车，不坐在车里干等。
-    // 特警车不等玩家停车：追到近处就减速，四个人一起下来
+    // 特警车不等玩家停车：追到近处就减速，四个人一起下来；被堵在近处也一样
     const target = player.vehicle;
     const playerOnFoot = !target;
     const swat = vehicle === this.swatVan;
-    const targetStopped = swat || !target || Math.abs(target.speed) < 1.5;
-    const arrive = dist < 20 || (playerOnFoot && dist < 45 && vehicle.haltTime > 1.2) || (swat && dist < 26);
+    // 玩家是不是在开车，看的是车靠自己挣来的速度（Vehicle.earned）：被警车顶得滑出去的车不算在开
+    const targetDriving = !!target && Math.abs(target.earned) > 1;
+    const targetStopped = swat || !targetDriving;
+    const arrive = dist < 20 || (playerOnFoot && dist < 45 && vehicle.haltTime > 1.2) || (swat && dist < SWAT_DEPLOY_RANGE && (dist < 26 || vehicle.haltTime > 1.2));
     if (arrive && targetStopped && Math.abs(vehicle.speed) < 3.5 && vehicle.deployCooldown <= 0) {
       vehicle.deployCooldown = 8;
       const crew = [...vehicle.passengers].filter((cop): cop is Actor => cop !== null);
@@ -456,7 +471,11 @@ export class PoliceSystem {
         cop.threatZ = tz;
       }
       this.park(vehicle);
-      if (swat) this.swatVan = null;
+      if (swat) {
+        // 四个人都下来了，这辆车不再归特警管；冷却从这里算，隔一会儿再来一辆
+        this.swatVan = null;
+        this.swatCooldown = SWAT_COOLDOWN;
+      }
       return;
     }
 
@@ -479,9 +498,13 @@ export class PoliceSystem {
       // 目标已经在身后：刹住再倒车掉头（倒车时反打方向）
       const overshoot = Math.abs(err) > 2.2 && dist < 12;
       vehicle.steerInput = overshoot ? -clamp(err * 2.4, -1, 1) : clamp(err * 2.6, -1, 1);
-      // 玩家步行：按剩余距离收油，停在 16 米外，不撞人；玩家开车：追上去挤撞，相对车速封顶；
+      // 玩家步行：按剩余距离收油，停在 16 米外，不撞人；
+      // 玩家开着车：追上去挤撞，相对车速封顶；
+      // 玩家在车里但没在开（停着、被顶得在滑）：按剩余距离收油，停在离车心 5 米多的地方再下车。
+      // 一头撞上去的话，停着的车会被一路顶出城——车辆低速时几乎没有阻力，被顶一下要滑出去十几米，警车追着再顶
       // 特警车到了近处先收油慢慢贴近，进了下车的距离就刹停
       let limit = playerOnFoot ? Math.min(14, Math.sqrt(12 * Math.max(0, dist - 16))) : Math.min(vehicle.spec.cruise * 1.6, Math.abs(target!.speed) + 9);
+      if (target && !targetDriving) limit = Math.abs(target.speed) + Math.min(9, Math.sqrt(12 * Math.max(0, dist - 5.4)));
       if (swat && !playerOnFoot && dist < SWAT_DEPLOY_RANGE) limit = Math.min(limit, dist < 26 ? 0 : 6);
       const diff = (overshoot ? 0 : limit) - vehicle.speed;
       vehicle.throttle = overshoot ? 0 : clamp(diff * 0.4, 0, 1);
@@ -568,6 +591,7 @@ export class PoliceSystem {
     this.helicopter = null;
     this.clearRoadblock();
     this.swatVan = null;
+    this.swatCooldown = 0;
     this.roadblockCooldown = 0;
   }
 
@@ -583,19 +607,17 @@ export class PoliceSystem {
     if (!vehicle || Math.hypot(vehicle.vel.x, vehicle.vel.z) < 6) return;
     const point = this.roadblockPoint;
     const city = this.world.city;
-    if (!findRoadblockPoint(city.roadNetwork, city.elevated, vehicle.pos.x, vehicle.pos.z, yawFromDir(vehicle.vel.x, vehicle.vel.z), ROADBLOCK_AHEAD_MIN, ROADBLOCK_AHEAD_MAX, point)) {
-      // 前方没有合适的路段（快到路口尽头、上了桥）：过一会儿再看
+    if (!findRoadblockPoint(city.roadNetwork, city.elevated, vehicle.pos.x, vehicle.pos.z, yawFromDir(vehicle.vel.x, vehicle.vel.z), ROADBLOCK_AHEAD_MIN, ROADBLOCK_AHEAD_MAX, point, this.roadClear)) {
+      // 前方没有合适的路段（快到路口尽头、上了桥），或者整段都堵着车：过一会儿再看
       this.roadblockCooldown = 2;
-      return;
-    }
-    // 那里正好有车经过就先不设，凭空叠在一起会把两辆车弹开
-    if (this.world.vehicles.some((other) => Math.hypot(other.pos.x - point.x, other.pos.z - point.z) < 10)) {
-      this.roadblockCooldown = 1.5;
       return;
     }
     this.roadblockCooldown = ROADBLOCK_COOLDOWN + Math.random() * 4;
     this.roadblock = this.buildRoadblock(point);
   }
+
+  /** 路障能不能设在 (x, z)：附近有车就不行，凭空叠在一起会把两辆车弹开 */
+  private readonly roadClear = (x: number, z: number): boolean => !this.world.vehicles.some((other) => Math.hypot(other.pos.x - x, other.pos.z - z) < 10);
 
   /** 两辆警车车头相对横在玩家这一侧的车道上，成一个尖头朝前的楔形；两名步警守在车后 */
   private buildRoadblock(point: RoadblockPoint): { x: number; z: number; vehicles: Vehicle[]; cops: Actor[] } {
@@ -738,13 +760,14 @@ export class PoliceSystem {
     // 机头对着飞行方向；几乎不动的时候对着玩家
     const moving = Math.hypot(this.heliVX, this.heliVZ);
     state.yaw = dampAngle(state.yaw, moving > 6 ? yawFromDir(this.heliVX, this.heliVZ) : yawFromDir(px - state.x, pz - state.z), 2.5, dt);
-    // 加速时低头，往哪边拐就往哪边侧倾：取这一帧速度的变化量在机身前后、左右方向上的分量
-    const ax = clamp((this.heliVX - oldVX) / dt, -40, 40);
-    const az = clamp((this.heliVZ - oldVZ) / dt, -40, 40);
+    // 加速时低头，往哪边拐就往哪边侧倾：取这一帧速度的变化量在机身前后、左右方向上的分量。
+    // 帧间隔为 0 时（仿真暂停）算不出加速度，只能当成 0：0 除以 0 是无效数，写进姿态之后就再也恢复不了，机身在画面上消失
+    const turnX = dt > 1e-6 ? clamp((this.heliVX - oldVX) / dt, -40, 40) : 0;
+    const turnZ = dt > 1e-6 ? clamp((this.heliVZ - oldVZ) / dt, -40, 40) : 0;
     const sin = Math.sin(state.yaw);
     const cos = Math.cos(state.yaw);
-    state.pitch = damp(state.pitch, clamp((ax * -sin + az * -cos) * 0.007, -0.3, 0.3), 6, dt);
-    state.roll = damp(state.roll, clamp((ax * cos + az * -sin) * 0.007, -0.3, 0.3), 6, dt);
+    state.pitch = damp(state.pitch, clamp((turnX * -sin + turnZ * -cos) * 0.007, -0.3, 0.3), 6, dt);
+    state.roll = damp(state.roll, clamp((turnX * cos + turnZ * -sin) * 0.007, -0.3, 0.3), 6, dt);
 
     // 探照灯照着玩家脚下
     const lit = world.groundAt(px, pz);

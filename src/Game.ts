@@ -1,7 +1,9 @@
 import { AudioSystem } from '@/audio/AudioSystem';
+import { RADIO_STATIONS } from '@/audio/Radio';
 import { Input } from '@/core/Input';
 import { clamp, yawFromDir } from '@/core/math';
 import { VEHICLES, WEAPONS } from '@/data/gameplay';
+import type { Vehicle } from '@/entities/Vehicle';
 import { CharacterView } from '@/render/CharacterView';
 import { CityView } from '@/render/CityView';
 import { Effects, type Marker } from '@/render/Effects';
@@ -19,7 +21,7 @@ import { PlayerSystem } from '@/systems/PlayerSystem';
 import { PoliceSystem } from '@/systems/PoliceSystem';
 import { TrafficSystem } from '@/systems/TrafficSystem';
 import type { Blip, RoutePoint } from '@/ui/HUD';
-import { HUD } from '@/ui/HUD';
+import { HUD, type SettingValue } from '@/ui/HUD';
 import { DEFAULT_SEED, generateCity } from '@/world/CityGenerator';
 import { gridX, gridZ } from '@/world/constants';
 import { districtAt } from '@/world/layout';
@@ -121,6 +123,10 @@ export class Game {
   readonly route: RoutePoint[] = [];
   private routeOriginX = 0;
   private routeOriginZ = 0;
+  /** 车内电台调在第几台（RADIO_STATIONS 的下标）；null 是关着的 */
+  private radioStation: number | null = 0;
+  /** 上一帧玩家坐的车：换车（上车、下车、被拽下来）时靠它发现 */
+  private radioVehicle: Vehicle | null = null;
 
   constructor(canvas: HTMLCanvasElement, root: HTMLElement) {
     this.renderer = new Renderer(canvas);
@@ -154,6 +160,7 @@ export class Game {
     canvas.addEventListener('mousedown', this.onCanvasDown);
     window.addEventListener('keydown', this.onMenuKey);
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('visibilitychange', this.onVisibility);
     this.audio.prepare();
     this.enterTitle();
   }
@@ -207,10 +214,11 @@ export class Game {
     this.player.camera.sensitivity = this.settings.sensitivity;
     this.player.camera.invertY = this.settings.invertY;
     this.audio.setVolumes(this.settings.volumeMaster, this.settings.volumeSfx, this.settings.volumeMusic);
+    this.hud.setLanguage(this.settings.language);
   }
 
   /** 设置界面上的改动：立刻生效，并存进 localStorage */
-  private setSetting(key: keyof Settings, value: number | boolean): void {
+  private setSetting(key: keyof Settings, value: SettingValue): void {
     // 取值范围由界面上的滑杆与开关限定，这里不再校验
     Object.assign(this.settings, { [key]: value });
     this.applySettings();
@@ -223,7 +231,12 @@ export class Game {
     this.mode = mode;
     this.modeTimer = 0;
     this.input.capture = mode === 'playing';
-    if (mode !== 'playing') this.input.clear();
+    if (mode !== 'playing') {
+      this.input.clear();
+      // 离开游玩状态（暂停、看地图、被浪费……）的当下就把电台停掉：平时它是每帧画面刷新时交给音频系统的，
+      // 标签页切到后台后画面刷新是停的，等不到那一帧
+      this.audio.setRadio(null);
+    }
   }
 
   private place(id: string): { x: number; z: number } {
@@ -305,6 +318,7 @@ export class Game {
     this.missions.completed.clear();
     this.activities.side.rampageDone.clear();
     this.activities.side.stuntDone.clear();
+    this.radioStation = 0;
     this.dayNight.setHour(15);
     this.begin();
     this.hud.notify('WASD 移动，鼠标转视角，Shift 冲刺');
@@ -333,6 +347,9 @@ export class Game {
     const side = this.activities.side;
     for (const index of data.rampages ?? []) side.rampageDone.add(index);
     for (const id of data.stunts ?? []) side.stuntDone.add(id);
+    // 没有这一项的旧存档按第一台算；台号不对的也按第一台
+    const radio = data.radio;
+    this.radioStation = radio === -1 ? null : typeof radio === 'number' && Number.isInteger(radio) && radio >= 0 && radio < RADIO_STATIONS.length ? radio : 0;
   }
 
   pause(): void {
@@ -568,6 +585,7 @@ export class Game {
       hour: this.dayNight.hour,
       rampages: [...this.activities.side.rampageDone],
       stunts: [...this.activities.side.stuntDone],
+      radio: this.radioStation ?? -1,
     });
   }
 
@@ -615,13 +633,14 @@ export class Game {
   }
 
   private frame = (now: number): void => {
+    // 先登记下一帧再推进这一帧：某一帧抛了异常（照常报进控制台）时，游戏也只是跳过这一帧，不会就此停住不刷新
+    requestAnimationFrame(this.frame);
     const real = this.last === 0 ? 1 / 60 : Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
     this.step(real);
     this.draw(real);
     // 本帧的按键按下/松开边沿只有效一帧
     this.input.endFrame();
-    requestAnimationFrame(this.frame);
   };
 
   step(real: number): void {
@@ -644,6 +663,12 @@ export class Game {
     const playing = mode === 'playing';
     if (player) {
       this.player.update(this.world, this.input, dt, playing && !this.dialogBlocking);
+      const vehicle = this.player.vehicle;
+      if (vehicle !== this.radioVehicle) {
+        this.radioVehicle = vehicle;
+        // 坐进车里时报一下正在播的台
+        if (vehicle && playing && this.radioStation !== null) this.hud.notify(this.radioLabel());
+      }
       this.traffic.update(dt, player.pos.x, player.pos.z, this.player.camera.yaw, DENSITY);
       this.missions.update(dt);
       this.police.update(dt, this.player.camera.yaw, DENSITY);
@@ -661,6 +686,9 @@ export class Game {
             this.setMode('shop');
             this.releaseLock();
           }
+        } else if (this.input.actionHit('radio')) {
+          if (vehicle) this.switchRadio();
+          else this.hud.notify('电台只能在车里收听');
         }
       }
       if (this.world.updatePickups(dt) > 0) this.audio.tone(880, 0.1, 0.1);
@@ -679,6 +707,18 @@ export class Game {
     // 任务的对白优先：上一个任务的收尾对白还没播完时直接接管
     if (playing && this.missions.dialog && (!this.dialogLines || !this.dialogBlocking)) this.startDialog(this.missions.dialog, true);
     this.updateDialog(real);
+  }
+
+  /** 车内切台：三个台依次轮过去，最后一档是关 */
+  private switchRadio(): void {
+    const next = this.radioStation === null ? 0 : this.radioStation + 1;
+    this.radioStation = next >= RADIO_STATIONS.length ? null : next;
+    this.hud.notify(this.radioStation === null ? '电台已关闭' : this.radioLabel());
+  }
+
+  private radioLabel(): string {
+    const station = RADIO_STATIONS[this.radioStation ?? 0];
+    return `电台：${station.name} · ${station.genre}`;
   }
 
   /** 标记：任务目标、支线活动的目标、安全屋、武器店与喷漆店 */
@@ -701,7 +741,7 @@ export class Game {
     return markers;
   }
 
-  /** 雷达上的点：任务目标、支线活动的目标、城市设施，以及通缉中的警察 */
+  /** 雷达上的点：任务目标、支线活动的目标、城市设施、直升机，以及通缉中的警察 */
   private collectBlips(): Blip[] {
     const blips = this.blips;
     blips.length = 0;
@@ -713,6 +753,9 @@ export class Game {
       if (place.kind !== 'safehouse' && place.kind !== 'gunshop' && place.kind !== 'spray') continue;
       blips.push({ x: place.x, z: place.z, color: place.kind === 'safehouse' ? '#67c46a' : place.kind === 'gunshop' ? '#ff9a3c' : '#39d6e8', square: true, size: 0.8 });
     }
+    // 直升机在四星通缉里一直在头顶：它不算「看得见玩家的警察」，降星之后还要飞上几秒才走
+    const helicopter = this.police.helicopter;
+    if (helicopter) blips.push({ x: helicopter.x, z: helicopter.z, color: '#3b7bff', size: 1.3 });
     if (this.police.stars === 0) return blips;
     const flash = Math.floor(this.elapsed * 5) % 2 === 0;
     for (const vehicle of this.world.vehicles) {
@@ -728,6 +771,8 @@ export class Game {
 
   draw(real: number): void {
     const camera = this.renderer.camera;
+    // 先按当前时刻算出天色：下面读到的夜间程度要是这一帧的值，不能是上一帧留下的
+    this.dayNight.evaluate();
     const nightAmount = this.dayNight.night;
     // 标题画面，以及从标题画面进的设置界面：镜头还在环绕市中心
     const backdrop = this.mode === 'title' || (this.mode === 'settings' && !this.world.player);
@@ -743,7 +788,6 @@ export class Game {
     } else {
       this.player.camera.apply(camera);
     }
-    this.dayNight.evaluate();
     this.dayNight.apply({
       sky: this.sky,
       water: this.water,
@@ -759,6 +803,8 @@ export class Game {
     this.cityView.update(camera, real, this.world.time, nightAmount);
     this.characters.sync(this.world);
     this.vehicleView.sync(this.world, nightAmount);
+    // 通缉四星起的直升机：模型、探照灯的光柱与地上的光斑；慢动作时旋翼也跟着慢下来
+    this.renderer.helicopter.update(this.police.helicopter, real * this.timeScale, nightAmount);
     this.effects.process(this.world.fx);
     this.effects.update(real * this.timeScale, this.world);
     this.effects.setMarkers(this.collectMarkers());
@@ -820,6 +866,10 @@ export class Game {
       }
     }
     this.audio.setSiren(sirenX, sirenZ, lx, lz, viewYaw);
+    const helicopter = this.police.helicopter;
+    this.audio.setRotor(helicopter ? helicopter.x : null, helicopter ? helicopter.z : 0, lx, lz, viewYaw);
+    // 电台只在车里、游玩中响：下车、暂停、地图、商店、被浪费或被捕、回到标题都停
+    this.audio.setRadio(vehicle && this.mode === 'playing' ? this.radioStation : null);
     for (const event of this.world.fx) {
       if (event.kind === 'explosion') {
         const d = Math.hypot(event.x - a.pos.x, event.z - a.pos.z);
@@ -930,9 +980,27 @@ export class Game {
     if (this.mode === 'playing' && !this.input.pointerLocked) this.input.requestLock();
   };
 
+  /** 标签页在后台时声音是我们挂起的；回到前台再恢复。没挂起过就不去恢复：那时上下文多半是还没得到用户手势 */
+  private audioHidden = false;
+
+  /**
+   * 标签页切到后台（或窗口被完全遮住）时浏览器不再给动画帧，游戏等于停住了，声音也要停：
+   * 电台是按自己的定时器往前排的，不挂起的话会在后台一直响。
+   */
+  private onVisibility = (): void => {
+    if (document.hidden) {
+      this.audioHidden = true;
+      this.audio.suspend();
+    } else if (this.audioHidden) {
+      this.audioHidden = false;
+      this.audio.resume();
+    }
+  };
+
   dispose(): void {
     window.removeEventListener('keydown', this.onMenuKey);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('visibilitychange', this.onVisibility);
     this.input.detach();
     this.renderer.gl.dispose();
   }

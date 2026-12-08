@@ -3,6 +3,7 @@ import type { PlayerSystem } from '@/systems/PlayerSystem';
 import type { PoliceSystem } from '@/systems/PoliceSystem';
 import { SideActivities } from '@/systems/SideActivities';
 import type { MissionBlip, MissionMarker } from '@/systems/MissionSystem';
+import { tr } from '@/ui/strings';
 import type { World } from '@/World';
 
 /**
@@ -42,7 +43,8 @@ export class Activities {
     this.shopNode = document.createElement('div');
     this.shopNode.id = 'shop';
     this.shopNode.className = 'screen';
-    this.shopNode.innerHTML = '<div class="panel"><h2 class="nb-display">枪火军械店</h2><div class="menu" id="shop-list"></div><div class="menu" style="margin-top:14px"><button class="nb-btn" id="shop-close">离开（Esc）</button></div></div>';
+    // 面板上的两处文字由 renderShop() 每次打开时按当前语言写
+    this.shopNode.innerHTML = '<div class="panel"><h2 class="nb-display"></h2><div class="menu" id="shop-list"></div><div class="menu" style="margin-top:14px"><button class="nb-btn" id="shop-close"></button></div></div>';
     root.appendChild(this.shopNode);
     this.shopList = this.shopNode.querySelector('#shop-list')!;
     this.shopNode.querySelector('#shop-close')!.addEventListener('click', () => {
@@ -207,12 +209,15 @@ export class Activities {
     return items;
   }
 
+  /** 把菜单写进面板。这里的文字都还是中文，写进界面时才按当前语言翻译 */
   private renderShop(): void {
+    this.shopNode.querySelector('h2')!.textContent = tr('枪火军械店');
+    this.shopNode.querySelector('#shop-close')!.textContent = tr('离开（Esc）');
     this.shopList.innerHTML = '';
     for (const item of this.items()) {
       const button = document.createElement('button');
       button.className = 'nb-btn';
-      button.textContent = item.label;
+      button.textContent = tr(item.label);
       button.addEventListener('click', () => {
         item.buy();
         this.renderShop();
@@ -221,7 +226,7 @@ export class Activities {
     }
     const money = document.createElement('div');
     money.style.cssText = 'margin-top:10px;font-size:20px;color:#7fe08a';
-    money.textContent = `现金 $${this.players.money}`;
+    money.textContent = tr(`现金 $${this.players.money}`);
     this.shopList.appendChild(money);
   }
 

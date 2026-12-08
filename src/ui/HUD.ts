@@ -2,10 +2,12 @@ import { HALF_CORRIDOR, ROAD, gridX } from '@/world/constants';
 import { LAND_RECTS, MAP_BOUNDS } from '@/world/layout';
 import type { Settings } from '@/save';
 import type { CityData } from '@/world/types';
+import { getLanguage, hasCJK, tr, useLanguage, type Language } from './strings';
 
 /**
  * 界面：HUD、雷达、全图、标题画面与暂停菜单。
  * 文字和菜单用 DOM + CSS；雷达与全图用 Canvas 2D，底图在城市生成时一次性画到离屏画布上，每帧只做旋转裁剪和标记绘制。
+ * 游戏传进来的文字一律是中文，写进界面前过一遍 tr()：语言是中文时它原样返回，是英文时换成英文（词典见 strings.ts）。
  */
 
 export interface Blip {
@@ -22,7 +24,9 @@ export interface Blip {
 export type RoutePoint = readonly [number, number];
 
 type SettingKey = keyof Settings;
-type SliderKey = Exclude<SettingKey, 'invertY'>;
+type SliderKey = Exclude<SettingKey, 'invertY' | 'language'>;
+/** 设置项的取值：滑杆是数字，开关是布尔值，语言是 'zh' 或 'en' */
+export type SettingValue = number | boolean | Language;
 
 /** 设置界面上的滑杆：取值范围与数值旁边显示的文字 */
 const SLIDERS: Record<SliderKey, { min: number; max: number; text: (value: number) => string }> = {
@@ -91,6 +95,7 @@ const CSS = `
 #title { background: linear-gradient(180deg, rgba(6,8,18,0.25) 0%, rgba(6,8,18,0.05) 40%, rgba(6,8,18,0.78) 100%); }
 #title .logo { position: absolute; left: 60px; top: 9%; font-size: 128px; line-height: 0.95; color: #fff; background: linear-gradient(180deg, #ffe29a 0%, #ff8a5c 48%, #ff4fa3 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; filter: drop-shadow(0 6px 0 rgba(0,0,0,0.75)); }
 #title .tag { position: absolute; left: 64px; top: calc(9% + 250px); font-size: 30px; color: #dfe8f5; text-shadow: 0 2px 0 #000; }
+#ui-root.en #title .tag { max-width: 400px; line-height: 1.25; }
 #title .menu { position: absolute; left: 64px; bottom: 12%; display: flex; flex-direction: column; gap: 10px; }
 #title.quiet .logo, #title.quiet .tag, #title.quiet .menu { visibility: hidden; }
 .panel { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 360px; padding: 26px 34px; background: rgba(8,10,20,0.9); border-radius: 12px; box-shadow: 0 10px 40px rgba(0,0,0,0.6); }
@@ -107,6 +112,8 @@ const CSS = `
 #settings input[type=range] { flex: 1; min-width: 0; accent-color: #ffd23f; cursor: pointer; }
 #settings .nb-btn.toggle { flex: 0 0 96px; padding: 6px 12px; text-align: center; font-size: 18px; border: 1px solid rgba(255,255,255,0.18); }
 #settings .nb-btn.toggle.on { color: #ffd23f; background: rgba(255,210,63,0.18); border-left-color: #ffd23f; }
+#settings .choice { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+#settings .choice .nb-btn.toggle + .nb-btn.toggle { border-left: 0; }
 #map { background: rgba(6,8,18,0.94); }
 #map canvas { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
 #map .hint { position: absolute; left: 24px; top: 20px; font-size: 18px; color: #cfd8e3; }
@@ -124,6 +131,7 @@ const CONTROLS = `
 <div><b>滚轮 / 1–5</b> 切换武器</div><div><b>R</b> 换弹</div>
 <div><b>F</b> 上车 / 抢车 / 下车</div><div><b>H</b> 喇叭</div>
 <div><b>E</b> 互动（商店、安全屋）</div><div><b>M / Tab</b> 地图</div>
+<div><b>T</b> 切换电台（车内）</div><div><b>/</b> 操作说明</div>
 <div><b>Esc</b> 暂停</div><div><b>F5</b> 快速存档</div>
 </div>`;
 
@@ -192,6 +200,7 @@ const HUD_HTML = `
   <div class="panel"><h2 class="nb-display">设置</h2>
     ${SLIDER_ROWS}
     <div class="row"><span class="label">Y 轴反转</span><button class="nb-btn toggle" id="btn-set-invert">关</button></div>
+    <div class="row"><span class="label">语言</span><span class="choice"><button class="nb-btn toggle" id="btn-set-zh">简体中文</button><button class="nb-btn toggle" id="btn-set-en">English</button></span></div>
     <div class="menu" style="margin-top:22px"><button class="nb-btn" id="btn-settings-back">返回</button></div>
   </div>
 </div>
@@ -200,6 +209,7 @@ const HUD_HTML = `
 
 /** 「回到标题」按钮平时的文字；点过一次后换成确认警告 */
 const QUIT_LABEL = '回到标题';
+const QUIT_WARNING = '再点一次：未存档的进度会丢失';
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -259,19 +269,36 @@ export class HUD {
   private blinking = false;
   private clockText = '';
   private lastHealth = 100;
-  private readonly noteTimers: { node: HTMLElement; left: number }[] = [];
+  private readonly noteTimers: { node: HTMLElement; left: number; text: string }[] = [];
   /** 「回到标题」点过一次、等玩家再点一次确认 */
   private quitArmed = false;
+  private invertY = false;
+  /**
+   * 各处文字的中文原文。游戏只在自己的状态变化时才重写某几处（区域名、任务标题、大字、通知），
+   * 切换语言时要靠它们把屏幕上已有的文字换掉
+   */
+  private objectiveSource = '';
+  private promptSource = '';
+  private subtitleSource: { speaker: string; text: string } = { speaker: '', text: '' };
+  private readonly weaponSource: { label: string; clip: number; reserve: number; reload: number } = { label: '', clip: 0, reserve: 0, reload: -1 };
+  private areaSource = '';
+  private missionTitleSource = '';
+  private readonly bigSource: { main: string; sub: string } = { main: '', sub: '' };
+  /** 静态面板（标题、暂停、帮助、设置、全图）里的文字节点与它的中文原文 */
+  private readonly staticText: { node: Text; zh: string }[] = [];
   /** 地图上设的路径点（世界坐标）；没有路径点时为 null */
   private waypoint: { x: number; z: number } | null = null;
   /** 全图最近一次绘制时的缩放：点击换算成世界坐标要用 */
   private mapViewScale = 1;
 
-  constructor(root: HTMLElement, private readonly city: CityData) {
+  constructor(
+    private readonly root: HTMLElement,
+    private readonly city: CityData,
+  ) {
     const style = document.createElement('style');
     style.textContent = CSS;
     document.head.appendChild(style);
-    root.innerHTML = HUD_HTML;
+    this.root.innerHTML = HUD_HTML;
     this.radar = el<HTMLCanvasElement>('radar');
     this.mapView = el<HTMLCanvasElement>('mapcanvas');
     this.money = el('money');
@@ -303,6 +330,24 @@ export class HUD {
     this.healthBar = el('bar-health').querySelector('i') as HTMLElement;
     this.armorBar = el('bar-armor').querySelector('i') as HTMLElement;
     this.mapCanvas = this.buildMap();
+    this.collectStaticText();
+  }
+
+  /**
+   * 把静态面板里的文字节点连着中文原文记下来，切换语言时整体换掉。
+   * 文字由代码随时改写的按钮（「回到标题」的确认警告、Y 轴反转开关的当前状态）不在此列，它们各自按状态重写；
+   * 语言选项上的「简体中文」也不在此列：选项写的是语言自己的名字，换成英文界面之后也不翻。
+   */
+  private collectStaticText(): void {
+    const managed = new Set(['btn-quit', 'btn-set-invert', 'btn-set-zh']);
+    for (const screen of [this.title, this.pause, this.help, this.settings, this.map]) {
+      const walker = document.createTreeWalker(screen, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const zh = node.textContent ?? '';
+        if (!hasCJK(zh) || managed.has(node.parentElement?.id ?? '')) continue;
+        this.staticText.push({ node: node as Text, zh });
+      }
+    }
   }
 
   /** 画一张全城的底图：水域、陆地、街区、公园、沙滩、道路、大桥与栈桥 */
@@ -373,7 +418,7 @@ export class HUD {
     if (on) {
       // 每次打开菜单都从「未确认」开始
       this.quitArmed = false;
-      el('btn-quit').textContent = QUIT_LABEL;
+      el('btn-quit').textContent = tr(QUIT_LABEL);
     }
   }
 
@@ -413,7 +458,7 @@ export class HUD {
     quit.onclick = () => {
       if (!this.quitArmed) {
         this.quitArmed = true;
-        quit.textContent = '再点一次：未存档的进度会丢失';
+        quit.textContent = tr(QUIT_WARNING);
         return;
       }
       actions.quit();
@@ -432,13 +477,14 @@ export class HUD {
       this.showSetting(key, values[key]);
     }
     this.showSetting('invertY', values.invertY);
+    this.showSetting('language', values.language);
   }
 
   /**
    * 设置界面上的改动：滑杆拖动、开关点选时立刻回调，由调用方应用并保存。
    * 滑杆的取值范围写在了 input 上，这里不再校验。
    */
-  bindSettings(change: (key: SettingKey, value: number | boolean) => void): void {
+  bindSettings(change: (key: SettingKey, value: SettingValue) => void): void {
     for (const key of Object.keys(SLIDERS) as SliderKey[]) {
       const input = el<HTMLInputElement>(`set-${key}`);
       input.addEventListener('input', () => {
@@ -449,22 +495,54 @@ export class HUD {
     }
     const invert = el('btn-set-invert');
     invert.onclick = () => {
-      const value = !invert.classList.contains('on');
+      const value = !this.invertY;
       this.showSetting('invertY', value);
       change('invertY', value);
     };
+    // 语言是并排的两项，点哪一项用哪一项
+    const pick = (language: Language) => () => {
+      this.showSetting('language', language);
+      change('language', language);
+    };
+    el('btn-set-zh').onclick = pick('zh');
+    el('btn-set-en').onclick = pick('en');
+  }
+
+  /** 切换界面语言：之后写进界面的文字按新语言显示，已经在屏幕上的也立即换掉 */
+  setLanguage(language: Language): void {
+    useLanguage(language);
+    // 英文的文字比中文长，个别地方要靠样式收一收（比如标题画面的标语折成两行）；中文下不加这个类
+    this.root.classList.toggle('en', language === 'en');
+    for (const entry of this.staticText) entry.node.data = tr(entry.zh);
+    el('btn-quit').textContent = tr(this.quitArmed ? QUIT_WARNING : QUIT_LABEL);
+    this.showSetting('invertY', this.invertY);
+    this.showSetting('language', language);
+    this.renderSubtitle();
+    this.renderWeapon();
+    this.objective.textContent = tr(this.objectiveSource);
+    this.prompt.textContent = tr(this.promptSource);
+    this.area.textContent = tr(this.areaSource);
+    this.missionTitle.textContent = tr(this.missionTitleSource);
+    this.bigMain.textContent = tr(this.bigSource.main);
+    this.bigSub.textContent = tr(this.bigSource.sub);
+    for (const note of this.noteTimers) note.node.textContent = tr(note.text);
   }
 
   /** 更新设置界面上一个项目旁边显示的数值或开关状态 */
-  private showSetting(key: SettingKey, value: number | boolean): void {
+  private showSetting(key: SettingKey, value: SettingValue): void {
     if (key === 'invertY') {
-      const invert = el('btn-set-invert');
-      const on = value === true;
-      invert.classList.toggle('on', on);
-      invert.textContent = on ? '开' : '关';
+      this.invertY = value === true;
+      el('btn-set-invert').classList.toggle('on', this.invertY);
+      el('btn-set-invert').textContent = tr(this.invertY ? '开' : '关');
       return;
     }
-    el<HTMLOutputElement>(`out-${key}`).textContent = SLIDERS[key].text(value as number);
+    if (key === 'language') {
+      el('btn-set-zh').classList.toggle('on', value === 'zh');
+      el('btn-set-en').classList.toggle('on', value === 'en');
+      return;
+    }
+    const slider = key as SliderKey;
+    el<HTMLOutputElement>(`out-${slider}`).textContent = SLIDERS[slider].text(value as number);
   }
 
   /**
@@ -505,8 +583,18 @@ export class HUD {
   }
 
   setWeapon(label: string, clip: number, reserve: number, reloadProgress: number): void {
-    this.weaponName.textContent = label;
-    if (reloadProgress >= 0) this.ammo.innerHTML = `<span class="reload">换弹中 ${'▌'.repeat(1 + Math.floor(reloadProgress * 6))}</span>`;
+    const source = this.weaponSource;
+    source.label = label;
+    source.clip = clip;
+    source.reserve = reserve;
+    source.reload = reloadProgress;
+    this.renderWeapon();
+  }
+
+  private renderWeapon(): void {
+    const { label, clip, reserve, reload } = this.weaponSource;
+    this.weaponName.textContent = tr(label);
+    if (reload >= 0) this.ammo.innerHTML = `<span class="reload">${tr('换弹中')} ${'▌'.repeat(1 + Math.floor(reload * 6))}</span>`;
     else this.ammo.textContent = reserve < 0 ? '' : `${clip} / ${reserve}`;
   }
 
@@ -522,20 +610,36 @@ export class HUD {
   }
 
   setObjective(text: string): void {
-    if (this.objective.textContent !== text) this.objective.textContent = text;
+    this.objectiveSource = text;
+    const shown = tr(text);
+    if (this.objective.textContent !== shown) this.objective.textContent = shown;
   }
 
   setTimer(seconds: number | null): void {
-    this.timer.style.display = seconds === null ? 'none' : '';
+    // 样式表里默认是 display: none，显示时必须明确写成 block：写空串等于删掉内联样式，样式表的隐藏又生效了
+    this.timer.style.display = seconds === null ? 'none' : 'block';
     if (seconds !== null) this.timer.textContent = `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
   }
 
   setPrompt(text: string): void {
-    if (this.prompt.textContent !== text) this.prompt.textContent = text;
+    this.promptSource = text;
+    const shown = tr(text);
+    if (this.prompt.textContent !== shown) this.prompt.textContent = shown;
   }
 
   setSubtitle(speaker: string, text: string): void {
-    this.subtitle.innerHTML = speaker ? `<b>${speaker}</b>：${text}` : text;
+    this.subtitleSource = { speaker, text };
+    this.renderSubtitle();
+  }
+
+  private renderSubtitle(): void {
+    const { speaker, text } = this.subtitleSource;
+    if (!speaker) {
+      this.subtitle.innerHTML = tr(text);
+      return;
+    }
+    // 中文用全角冒号，英文用半角冒号加空格
+    this.subtitle.innerHTML = `<b>${tr(speaker)}</b>${getLanguage() === 'en' ? ': ' : '：'}${tr(text)}`;
   }
 
   setCrosshair(visible: boolean): void {
@@ -544,14 +648,16 @@ export class HUD {
 
   /** 进入新的区域时淡入区域名 */
   setArea(name: string): void {
-    if (this.area.textContent !== name) {
-      this.area.textContent = name;
+    if (this.areaSource !== name) {
+      this.areaSource = name;
+      this.area.textContent = tr(name);
       this.areaTimer = 4;
     }
   }
 
   showMissionTitle(title: string): void {
-    this.missionTitle.textContent = title;
+    this.missionTitleSource = title;
+    this.missionTitle.textContent = tr(title);
     this.titleTimer = 5;
   }
 
@@ -572,9 +678,9 @@ export class HUD {
   notify(text: string, kind = ''): void {
     const node = document.createElement('div');
     node.className = `note ${kind}`;
-    node.textContent = text;
+    node.textContent = tr(text);
     this.notes.appendChild(node);
-    this.noteTimers.push({ node, left: 5 });
+    this.noteTimers.push({ node, left: 5, text });
     while (this.noteTimers.length > 5) {
       this.noteTimers.shift()!.node.remove();
     }
@@ -589,9 +695,11 @@ export class HUD {
 
   /** 屏幕中央的大字，例如 WASTED */
   showBig(main: string, sub: string, color: string, seconds: number): void {
-    this.bigMain.textContent = main;
+    this.bigSource.main = main;
+    this.bigSource.sub = sub;
+    this.bigMain.textContent = tr(main);
     this.bigMain.style.color = color;
-    this.bigSub.textContent = sub;
+    this.bigSub.textContent = tr(sub);
     this.big.style.opacity = '1';
     this.bigTimer = seconds;
   }

@@ -8,9 +8,9 @@ const city: CityData = generateCity();
 const net = city.roadNetwork;
 const point = { x: 0, z: 0, d: -1 };
 
-/** 朝 yaw 方向从 (x, z) 出发找路障落点；min/max 是前方距离的范围 */
-function find(x: number, z: number, yaw: number, minAhead = 90, maxAhead = 120): boolean {
-  return findRoadblockPoint(net, city.elevated, x, z, yaw, minAhead, maxAhead, point);
+/** 朝 yaw 方向从 (x, z) 出发找路障落点；min/max 是前方距离的范围，clear 用来排除不能设卡的候选点 */
+function find(x: number, z: number, yaw: number, minAhead = 90, maxAhead = 120, clear?: (x: number, z: number) => boolean): boolean {
+  return findRoadblockPoint(net, city.elevated, x, z, yaw, minAhead, maxAhead, point, clear);
 }
 
 /** 找一条沿 axis 方向连续经过 count 个路口的直路，返回起点路口的网格下标；bridgeRows 里的不要 */
@@ -56,6 +56,19 @@ describe('findRoadblockPoint', () => {
     expect(point.d).toBe(2);
     expect(point.x).toBeCloseTo(x, 5);
     expect(point.z).toBeCloseTo(z + 120, 5);
+  });
+
+  it('落点附近有车就往近处换一个候选点，整段都有车就不设卡', () => {
+    const road = straightRoad('ew', 4);
+    expect(road).not.toBeNull();
+    if (!road) return;
+    const x = gridX(road.i) + 20;
+    const z = gridZ(road.j);
+    // 120 米处停着一辆车：它前后 10 米内都不设卡，114 米处只离它 6 米，由远及近退到 108 米
+    expect(find(x, z, -Math.PI / 2, 90, 120, (cx, cz) => Math.hypot(cx - (x + 120), cz - z) > 10)).toBe(true);
+    expect(point.x).toBeCloseTo(x + 108, 5);
+    expect(point.z).toBeCloseTo(z, 5);
+    expect(find(x, z, -Math.PI / 2, 90, 120, () => false)).toBe(false);
   });
 
   it('横穿马路的方向、不在路上的时候都不设卡', () => {

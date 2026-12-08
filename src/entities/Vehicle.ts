@@ -15,6 +15,22 @@ import type { World } from '@/World';
 
 export type VehicleController = 'none' | 'player' | 'traffic' | 'police' | 'mission';
 
+/** 车靠自己挣来的速度要超过这么多（米/秒），它撞到的东西才算司机干的 */
+const RAM_SPEED = 2;
+
+/**
+ * 车靠自己挣来的速度里，冲向 (nx, nz) 方向的那一部分。判断一次碰撞算不算这辆车的司机干的只看它：
+ * 被别的车顶出去的速度不在里面，所以停在原地被警车撞、被顶走之后又撞到的，都不算
+ */
+export function earnedToward(vehicle: Vehicle, nx: number, nz: number): number {
+  return vehicle.earned * (-Math.sin(vehicle.yaw) * nx - Math.cos(vehicle.yaw) * nz);
+}
+
+/** 车压到人算不算司机的：得是靠着油门（或倒挡）的速度压过去的 */
+export function driverAtFault(vehicle: Vehicle): boolean {
+  return Math.abs(vehicle.earned) > RAM_SPEED && vehicle.earned * vehicle.speed > 0;
+}
+
 let nextId = 1;
 
 export class Vehicle {
@@ -63,6 +79,12 @@ export class Vehicle {
   inWater = false;
   /** 最近一次撞出声响的游戏时间，用来给撞击音限频 */
   lastCrash = -10;
+  /**
+   * 车速里靠自己挣来的那一部分（米/秒，沿车头方向，倒车为负）：踩油门、挂倒挡加上去的；
+   * 阻力让车速按比例变慢时它跟着变慢，撞墙、被撞得弹回来也按比例减掉，被别的车顶快了不增加。
+   * 碰撞算不算司机干的只看它（earnedToward、driverAtFault）
+   */
+  earned = 0;
 
   /** AI（交通与警察）的路线状态：从 A 经 B 驶向 C，lane 是车道中心线到道路中心线的距离 */
   routeA = -1;
@@ -128,23 +150,40 @@ export function stepVehicle(world: World, v: Vehicle, dt: number): void {
   let forwardSpeed = v.vel.x * fx + v.vel.z * fz;
   let sideSpeed = v.vel.x * lx + v.vel.z * lz;
 
+  // 上一步之后车速又被碰撞改过（v.speed 是上一步物理算完时的纵向速度）。撞慢了，挣来的那部分按同样的比例变少；
+  // 被撞得掉了个头就不算自己开出来的了；被别的车顶快了不算自己挣的，不跟着涨
+  if (v.earned !== 0) {
+    if (forwardSpeed * v.speed <= 0) v.earned = 0;
+    else if (Math.abs(forwardSpeed) < Math.abs(v.speed)) v.earned *= Math.abs(forwardSpeed) / Math.abs(v.speed);
+  }
+
   if (v.airborne) {
     v.vy -= 18 * dt;
     v.pos.y += v.vy * dt;
     v.yaw += v.yawRate * dt;
     v.yawRate *= Math.exp(-0.6 * dt);
   } else {
-    let force = 0;
+    // 引擎与刹车带来的加速度：它们改变的速度是司机自己挣来的
+    let drive = 0;
     if (v.throttle > 0) {
       const ratio = clamp(Math.max(0, forwardSpeed) / spec.maxSpeed, 0, 1);
-      force += v.throttle * spec.accel * (1 - ratio * ratio * 0.8);
+      drive += v.throttle * spec.accel * (1 - ratio * ratio * 0.8);
     }
     // 刹车键在车已停住或正在后退时是倒挡
-    if (v.brake > 0) force -= forwardSpeed > 0.6 ? v.brake * 26 : v.brake * spec.accel * 0.75;
-    force -= forwardSpeed * 0.06 + forwardSpeed * Math.abs(forwardSpeed) * 0.0024;
-    if (v.handbrake) force -= clamp(forwardSpeed * 6, -14, 14);
-    forwardSpeed += force * dt;
+    if (v.brake > 0) drive -= forwardSpeed > 0.6 ? v.brake * 26 : v.brake * spec.accel * 0.75;
+    const resist = -(forwardSpeed * 0.06 + forwardSpeed * Math.abs(forwardSpeed) * 0.0024) - (v.handbrake ? clamp(forwardSpeed * 6, -14, 14) : 0);
+    // 阻力让车速变慢多少，挣来的那部分也按同一个比例变慢；引擎这一步新挣来的再加到它上面
+    if (v.earned !== 0 && forwardSpeed !== 0) {
+      const slowed = forwardSpeed + resist * dt;
+      if (slowed * forwardSpeed <= 0) v.earned = 0;
+      else v.earned *= Math.abs(slowed / forwardSpeed);
+    }
+    v.earned += drive * dt;
+    forwardSpeed += (drive + resist) * dt;
     forwardSpeed = clamp(forwardSpeed, -spec.reverseSpeed, spec.maxSpeed);
+    // 挣来的速度不会比实际速度还大，方向也不会相反
+    v.earned = clamp(v.earned, -Math.abs(forwardSpeed), Math.abs(forwardSpeed));
+    if (v.earned * forwardSpeed < 0) v.earned = 0;
     sideSpeed *= Math.exp(-(v.handbrake ? 2.0 : spec.grip) * dt);
 
     const targetSteer = (v.steerInput * spec.steer) / (1 + Math.abs(forwardSpeed) * 0.05);
@@ -192,9 +231,9 @@ export function stepVehicle(world: World, v: Vehicle, dt: number): void {
     } else {
       const dy = ground - v.pos.y;
       if (dy > -0.45) {
-        // 贴着地面走；vy 记录沿坡度的竖直速度，冲出坡道断崖时就是起跳速度
+        // 贴着地面走；vy 记录沿坡度的竖直速度，冲出坡道断崖时就是起跳速度。帧间隔为 0（仿真暂停）时算不出来，按 0 算
         v.pos.y = ground;
-        v.vy = clamp(dy / dt, -25, 25);
+        v.vy = dt > 1e-6 ? clamp(dy / dt, -25, 25) : 0;
       } else {
         v.airborne = true;
       }
@@ -392,11 +431,15 @@ export function collideVehicles(world: World, a: Vehicle, b: Vehicle): void {
     const cx = a.pos.x + nx * ahl * 0.7;
     const cz = a.pos.z + nz * ahl * 0.7;
     world.emitFx('crash', cx, a.pos.y + 0.7, cz, Math.min(1, impact / 14));
-    world.damageVehicle(a, (impact - 3) * 9, { player: b.isPlayerDriven, silent: true });
-    world.damageVehicle(b, (impact - 3) * 9, { player: a.isPlayerDriven, silent: true });
+    // 谁撞的谁，只看各自靠自己挣来的速度里冲向对方的分量（earnedToward）：停在原地被警车撞到的车不算是它撞的警车，
+    // 不然警察一顶通缉就往上涨；被顶出去之后惯性带出来的碰撞同理
+    const aFault = earnedToward(a, nx, nz) > RAM_SPEED;
+    const bFault = earnedToward(b, -nx, -nz) > RAM_SPEED;
+    world.damageVehicle(a, (impact - 3) * 9, { player: bFault && b.isPlayerDriven, silent: true });
+    world.damageVehicle(b, (impact - 3) * 9, { player: aFault && a.isPlayerDriven, silent: true });
     if (world.time - a.lastCrash > 0.5) {
       a.lastCrash = world.time;
-      if (a.isPlayerDriven || b.isPlayerDriven) {
+      if ((a.isPlayerDriven && aFault) || (b.isPlayerDriven && bFault)) {
         const other = a.isPlayerDriven ? b : a;
         world.crime(other.spec.police ? 12 : 2);
       }

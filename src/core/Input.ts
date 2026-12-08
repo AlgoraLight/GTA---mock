@@ -11,6 +11,7 @@ export type Action =
   | 'aim'
   | 'interact'
   | 'enterExit'
+  | 'radio'
   | 'reload'
   | 'horn'
   | 'map'
@@ -40,6 +41,7 @@ export const BINDINGS: Record<Action, readonly string[]> = {
   aim: [MOUSE_RIGHT],
   interact: ['KeyE'],
   enterExit: ['KeyF'],
+  radio: ['KeyT'],
   reload: ['KeyR'],
   horn: ['KeyH'],
   map: ['KeyM', 'Tab'],

@@ -1,9 +1,11 @@
 import type { FxEvent } from '@/World';
+import { Radio } from './Radio';
 
 /**
  * 音频：全部用 Web Audio 实时合成，不带任何音频文件。
  * 一次性音效（枪声、撞击、爆炸、喇叭）由特效事件触发，按距离衰减并按方位做左右声像；
  * 引擎、轮胎打滑、警笛、直升机旋翼是持续发声体，由游戏每帧更新参数。
+ * 车内电台（见 Radio.ts）走单独的音乐总线，音量是 setVolumes 的第三个参数。
  * 浏览器要求音频上下文在用户的第一次交互之后才能启动：页面加载后先调用 prepare() 把上下文和发声链路建好，
  * 进入游戏时再调用 unlock() 启动。
  */
@@ -17,12 +19,23 @@ export class AudioSystem {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private sfxBus: GainNode | null = null;
+  private musicBus: GainNode | null = null;
   private noise: AudioBuffer | null = null;
   private engine: ({ osc: OscillatorNode; sub: OscillatorNode; filter: BiquadFilterNode } & Continuous) | null = null;
   private skid: ({ filter: BiquadFilterNode } & Continuous) | null = null;
   private siren: ({ osc: OscillatorNode } & Continuous) | null = null;
   private rotor: Continuous | null = null;
+  /** 第一次打开电台时才建 */
+  private radio: Radio | null = null;
+  /** 电台正开着：引擎声让一让 */
+  private radioOn = false;
   private volumes = { master: 0.8, sfx: 1, music: 0.5 };
+
+  /**
+   * 电台开着时引擎声压到这个比例。默认音量下电台和全油门的引擎声差不多响（实测均方根 0.03–0.05 对 0.04），
+   * 不压的话车一跑起来音乐就被盖住；电台关着时引擎声不受影响
+   */
+  private static readonly ENGINE_UNDER_RADIO = 0.45;
 
   /**
    * 创建音频上下文与常驻的发声链路。页面加载后就调用：创建上下文要上百毫秒，
@@ -37,6 +50,9 @@ export class AudioSystem {
       this.master.connect(context.destination);
       this.sfxBus = context.createGain();
       this.sfxBus.connect(this.master);
+      // 电台的音乐总线：页面加载时只建这一条，音符要等真正开播才建
+      this.musicBus = context.createGain();
+      this.musicBus.connect(this.master);
       // 2 秒的白噪声，循环使用
       const buffer = context.createBuffer(1, context.sampleRate * 2, context.sampleRate);
       const data = buffer.getChannelData(0);
@@ -134,6 +150,18 @@ export class AudioSystem {
     if (!this.ctx || !this.master || !this.sfxBus) return;
     this.master.gain.value = this.volumes.master;
     this.sfxBus.gain.value = this.volumes.sfx;
+    if (this.musicBus) this.musicBus.gain.value = this.volumes.music;
+  }
+
+  /**
+   * 车内电台：调到第几台（RADIO_STATIONS 的下标），传 null 关掉。
+   * 只有车里才响由调用方负责：下车、暂停、回到标题时传 null。上下文还挂着的时候调用是安全的，恢复之后从当时的位置接着播。
+   */
+  setRadio(station: number | null): void {
+    this.radioOn = station !== null;
+    if (!this.ctx || !this.musicBus) return;
+    this.radio ??= new Radio(this.ctx, this.musicBus);
+    this.radio.tune(station);
   }
 
   /** 由声源相对听者的位置算出音量系数与左右声像 */
@@ -271,7 +299,7 @@ export class AudioSystem {
     e.osc.frequency.setTargetAtTime(52 + r * 175, now, 0.05);
     e.sub.frequency.setTargetAtTime(26 + r * 88, now, 0.05);
     e.filter.frequency.setTargetAtTime(700 + r * 2200, now, 0.05);
-    e.gain.gain.setTargetAtTime(active ? 0.045 + load * 0.06 : 0, now, 0.08);
+    e.gain.gain.setTargetAtTime(active ? (0.045 + load * 0.06) * (this.radioOn ? AudioSystem.ENGINE_UNDER_RADIO : 1) : 0, now, 0.08);
   }
 
   /** 轮胎打滑声，amount 为 0–1 */
@@ -309,7 +337,11 @@ export class AudioSystem {
     if (this.ctx && this.ctx.state === 'running') void this.ctx.suspend();
   }
 
+  /**
+   * 不看当前状态，直接请求恢复：紧接着 suspend 之后调用时，状态要等挂起完成才会变成 suspended，
+   * 这时按状态判断会跳过恢复，声音就一直停着。恢复请求排在挂起后面，最终一定是恢复的。
+   */
   resume(): void {
-    if (this.ctx && this.ctx.state === 'suspended') void this.ctx.resume();
+    if (this.ctx && this.ctx.state !== 'closed') void this.ctx.resume();
   }
 }

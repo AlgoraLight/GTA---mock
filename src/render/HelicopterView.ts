@@ -25,8 +25,19 @@ const ROTOR_TAIL: [number, number, number] = [0.3, 2.1, 4.45];
 const DOWN = new THREE.Vector3(0, -1, 0);
 /** 探照灯从机腹下面打出去 */
 const LAMP_Y = 0.6;
-/** 与 Renderer 里那盏聚光灯的半角一致，用来算光柱的张角 */
-const BEAM_ANGLE = 0.2;
+/** 夜里机身自己发出的微光：机腹只被地面反光照到，不发光的话和夜空分不出来 */
+const NIGHT_GLOW = 0x3b4c80;
+/**
+ * 光柱的半角。比 Renderer 里那盏聚光灯的半角（0.2）窄：玩家自己的镜头就在身后四五米，光柱比这还宽的话，
+ * 镜头总在光柱里面或者正对着柱底，看到的是一整片雾和几道横穿画面的亮边。窄下来才是从外面看到的一根光柱，
+ * 聚光灯照亮的地面比光柱的落点大一圈，看起来是光洒开了
+ */
+const BEAM_ANGLE = 0.1;
+/**
+ * 聚光灯的强度。这盏灯的衰减指数是 1.1 而不是 2（见 Renderer 里建聚光灯的地方），直升机在 40 米高，
+ * 这个强度在正下方的照度约是 2：地面是一圈明显的亮斑。强度再往上加十倍，照到的地面整个过曝成白色
+ */
+const SEARCHLIGHT = 125;
 
 const VERTEX_PARS = /* glsl */ `
 attribute vec4 aRotor;
@@ -101,8 +112,6 @@ function buildParts(): THREE.BufferGeometry[] {
   statics.add(PRIM.wedge, 0, 0.75, -1.85, 1.7, 0.75, 1.3, BODY, Math.PI);
   statics.add(PRIM.box, 0, 1.25, -0.2, 1.94, 0.55, 1.2, GLASS);
   statics.add(PRIM.box, 0, 1.5, -1.32, 1.5, 0.5, 0.08, GLASS, 0, 0.55);
-  // 侧面的白色饰条
-  statics.add(PRIM.box, 0, 0.95, 0.2, 1.94, 0.16, 2.0, TRIM);
   // 尾梁、垂尾、平尾
   statics.add(PRIM.box, 0, 1.5, 2.6, 0.42, 0.42, 3.8, BODY);
   statics.add(PRIM.box, 0, 1.6, 4.35, 0.1, 1.2, 0.7, BODY);
@@ -121,18 +130,25 @@ function buildParts(): THREE.BufferGeometry[] {
   tail.add(PRIM.box, 0.3, 2.1 - 0.8, 4.45, 0.05, 1.6, 0.17, BLADE);
   tail.add(PRIM.box, 0.3, 2.1 - 0.085, 4.45, 0.05, 0.17, 1.6, BLADE);
 
+  // 侧面的白色饰条：夜里自己发一点光。机身是深蓝色，夜里从下面看只被地面反光照到，和夜空几乎分不出来
+  const trim = new GeoBatch();
+  trim.add(PRIM.box, 0, 0.95, 0.2, 1.94, 0.16, 2.0, TRIM);
+
   const lamp = (x: number, y: number, z: number, glow: number, blink: number): THREE.BufferGeometry[] => {
     const batch = new GeoBatch();
-    batch.add(PRIM.box, x, y, z, 0.18, 0.16, 0.18, 0x101010);
+    batch.add(PRIM.box, x, y, z, 0.26, 0.2, 0.26, 0x101010);
     return [tag(batch.build()!, 0, ROTOR_MAIN, glow, blink)];
   };
   return [
     tag(statics.build()!, 0, ROTOR_MAIN, 0, 0),
+    tag(trim.build()!, 0, ROTOR_MAIN, 0x3a4358, 0),
     tag(main.build()!, 1, ROTOR_MAIN, 0, 0),
     tag(tail.build()!, 2, ROTOR_TAIL, 0, 0),
-    // 机腹的红蓝闪灯交替亮，垂尾顶上是慢闪的红色防撞灯，机头一盏常亮的着陆灯
+    // 机腹的红蓝闪灯交替亮，机头一盏常亮的着陆灯，机身两侧左红右绿的航行灯常亮，垂尾顶上是慢闪的红色防撞灯
     ...lamp(-0.98, 0.72, -0.4, 0x2050ff, 1),
     ...lamp(0.98, 0.72, -0.4, 0xff2a1a, 2),
+    ...lamp(-0.98, 0.8, 1.0, 0xff1a1a, 0),
+    ...lamp(0.98, 0.8, 1.0, 0x1aff5a, 0),
     ...lamp(0, 2.8, 4.35, 0xff2a1a, 3),
     ...lamp(0, 0.78, -2.42, 0xfff0d0, 0),
   ];
@@ -156,6 +172,7 @@ function buildBeam(): THREE.BufferGeometry {
 export class HelicopterView {
   readonly group = new THREE.Group();
   private readonly body: THREE.Mesh;
+  private readonly bodyMaterial: THREE.MeshLambertMaterial;
   private readonly beam: THREE.Mesh;
   private readonly pool: THREE.Mesh;
   private readonly uniforms = { uSpin: { value: 0 }, uTime: { value: 0 } };
@@ -182,6 +199,7 @@ export class HelicopterView {
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${FRAGMENT_EMISSIVE}`);
     };
     material.customProgramCacheKey = () => 'neonbay-helicopter';
+    this.bodyMaterial = material;
     const geometry = mergeGeometries(buildParts(), false)!;
     geometry.computeBoundingSphere();
     this.body = new THREE.Mesh(geometry, material);
@@ -215,6 +233,7 @@ export class HelicopterView {
       return;
     }
     this.group.visible = true;
+    this.bodyMaterial.emissive.setHex(NIGHT_GLOW).multiplyScalar(Math.max(0, Math.min(1, night)));
     this.spin += dt * ROTOR_RATE;
     this.time += dt;
     this.uniforms.uSpin.value = this.spin;
@@ -233,17 +252,18 @@ export class HelicopterView {
     this.beam.quaternion.copy(this.quaternion);
     this.beam.scale.set(radius, length, radius);
     this.beam.visible = true;
-    this.beamMaterial.opacity = 0.16 + night * 0.5;
+    this.beamMaterial.opacity = 0.14 + night * 0.34;
 
     const flat = Math.max(0.35, this.direction.y);
     this.pool.position.set(state.lightX, state.lightY + 0.12, state.lightZ);
     this.pool.rotation.set(0, Math.atan2(-this.direction.z, this.direction.x), 0);
-    this.pool.scale.set((radius * 2) / flat, 1, radius * 2);
+    this.pool.scale.set((radius * 2.6) / flat, 1, radius * 2.6);
     this.pool.visible = true;
-    this.poolMaterial.opacity = 0.18 + night * 0.42;
+    // 光斑是叠加混合，夜里还要再乘 2.2 倍曝光：再亮的话玩家站进光柱里时，脚下这一片整个过曝成白色
+    this.poolMaterial.opacity = 0.08 + night * 0.2;
 
     this.searchlight.position.set(state.x, topY, state.z);
     this.searchlight.target.position.set(state.lightX, state.lightY, state.lightZ);
-    this.searchlight.intensity = 1500 * night;
+    this.searchlight.intensity = SEARCHLIGHT * night;
   }
 }

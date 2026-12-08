@@ -87,6 +87,162 @@
     }
   };
 
+  /**
+   * 「通缉升级后的增援」的正文。这个场景让玩家一直坐在停着的车里：按规则，坐在停下的车里被警察贴身一会儿就被捕，
+   * 被捕之后后面的断言全都落空。这里测的是增援，所以正文跑的时候把「被捕」挡掉（onBusted 是 Game 挂在 World 上的回调），跑完再挂回去
+   */
+  const reinforcementsBody = () => {
+    const onBusted = w.onBusted;
+    w.onBusted = () => {};
+    try {
+      nb.newGame();
+      run(1);
+      const police = g.police;
+      const view = g.renderer.helicopter;
+      const a = g.player.actor;
+      /**
+       * 每半秒把星级续一次：没有警察看得见玩家时，过十几秒星星就开始往下掉。玩家站着挨枪子，顺手回满生命；
+       * 车也一直是好的——停着的车挨二十几秒顶撞就会被撞坏，这里测的是增援，不是玩家能在车里活多久
+       */
+      const hold = (stars, seconds) => {
+        for (let t = 0; t < seconds; t += 0.5) {
+          nb.setWanted(stars);
+          a.health = a.maxHealth;
+          if (g.player.vehicle) g.player.vehicle.health = g.player.vehicle.spec.health;
+          run(0.5);
+        }
+      };
+      // 旋翼声的音量要过一会儿才爬上去，这里只确认游戏每帧把直升机的位置交给了音频
+      let rotorAt = null;
+      const setRotor = g.audio.setRotor.bind(g.audio);
+      g.audio.setRotor = (x, z, lx, lz, yaw) => {
+        rotorAt = x === null ? null : [x, z];
+        return setRotor(x, z, lx, lz, yaw);
+      };
+      g.draw(1 / 60);
+      check(police.helicopter === null && !view.group.visible && g.renderer.searchlight.intensity === 0 && rotorAt === null, '没有通缉时没有直升机：不画、探照灯关着、没有旋翼声');
+
+      // 三星：在前方的直路上设路障。车停在南北向的主干道上，车头朝北
+      const car = w.spawnVehicle('sports', -79.25, -60, 0);
+      nb.teleport(car.pos.x + 2.2, car.pos.z);
+      run(0.2);
+      tap('KeyF');
+      run(0.3);
+      check(g.player.vehicle === car, '坐上路边的跑车');
+      nb.setWanted(3);
+      nb.key('KeyW', true);
+      let blockAt = -1;
+      for (let t = 0; t < 4; t += 1 / 60) {
+        run(1 / 60);
+        if (police.roadblock) {
+          blockAt = t;
+          break;
+        }
+      }
+      nb.key('KeyW', false);
+      run(0.1);
+      const block = police.roadblock;
+      if (!block) {
+        check(false, '三星开车后 4 秒内没有设路障');
+        return;
+      }
+      const ahead = Math.hypot(block.x - car.pos.x, block.z - car.pos.z);
+      check(ahead > 85 && ahead < 125 && block.z < car.pos.z, `三星开车后 ${blockAt.toFixed(1)} 秒在前方 ${ahead.toFixed(0)} 米设下路障`);
+      check(block.vehicles.length === 2 && block.vehicles.every((v) => v.handbrake && v.siren), '路障是两辆拉着警笛的警车');
+      check(block.cops.length >= 1 && block.cops.every((cop) => cop.alive && !cop.vehicle), '路障后面有步警守着');
+
+      // 步警守在车后：玩家停在远处不动，开近了才冲上来
+      const posts = block.cops.map((cop) => [cop.pos.x, cop.pos.z]);
+      nb.teleport(block.x, block.z + 40);
+      hold(3, 3);
+      const held = block.cops.map((cop, i) => Math.hypot(cop.pos.x - posts[i][0], cop.pos.z - posts[i][1]));
+      check(police.roadblock === block && held.every((moved) => moved < 0.1), `玩家停在 40 米外：步警守在原地（挪动 ${held.map((moved) => moved.toFixed(2)).join('、')} 米）`);
+      nb.teleport(block.x, block.z + 22);
+      hold(3, 2.5);
+      const engaged = block.cops.map((cop, i) => Math.hypot(cop.pos.x - posts[i][0], cop.pos.z - posts[i][1]));
+      // 要绕过横在路上的两辆警车，个别人会在车后被挡一下，所以只要求都离开了岗位、至少一人冲出去
+      check(engaged.every((moved) => moved > 1) && engaged.some((moved) => moved > 5) && police.posts.size === 0, `开到 22 米内：步警冲上来（离开岗位 ${engaged.map((moved) => moved.toFixed(1)).join('、')} 米）`);
+      nb.setWanted(2);
+      run(0.3);
+      check(police.roadblock === null && police.posts.size === 0, '降到三星以下：路障撤掉');
+      // 挪远一点再接着测，免得追上来的警察把车顶得到处跑
+      nb.teleport(-79.25, -60);
+      car.vel.set(0, 0, 0);
+      for (const vehicle of [...w.vehicles]) if (vehicle !== car && vehicle.controller === 'police') vehicle.remove = true;
+      for (const cop of w.actors) if (cop.role === 'cop') cop.remove = true;
+      run(0.3);
+
+      // 四星：直升机
+      nb.setTime(22);
+      nb.setWanted(4);
+      run(1);
+      const spawned = police.helicopter;
+      check(!!spawned && Math.hypot(spawned.x - a.pos.x, spawned.z - a.pos.z) > 150, spawned ? '四星：直升机从视野外进场' : '四星之后没有直升机');
+      hold(4, 9);
+      const heli = police.helicopter;
+      const horizontal = heli ? Math.hypot(heli.x - a.pos.x, heli.z - a.pos.z) : -1;
+      const above = heli ? heli.y - a.pos.y : -1;
+      check(horizontal >= 0 && horizontal < 10 && above > 35 && above < 45, heli ? `飞到玩家上空盘旋（水平 ${horizontal.toFixed(1)} 米，高出 ${above.toFixed(0)} 米）` : '直升机飞走了');
+      check(!!heli && Math.hypot(heli.lightX - a.pos.x, heli.lightZ - a.pos.z) < 1.5, '探照灯照着玩家');
+      nb.setCamera(Math.atan2(-(heli.x - a.pos.x), -(heli.z - a.pos.z)), 0.6);
+      g.draw(1 / 60);
+      check(view.group.visible && g.renderer.searchlight.intensity > 0, '画面上画出直升机，夜里探照灯亮着（强度 ' + Number(g.renderer.searchlight.intensity.toFixed(0)) + '）');
+      check(!!rotorAt && Math.hypot(rotorAt[0] - heli.x, rotorAt[1] - heli.z) < 0.01, '旋翼声跟着直升机的位置');
+      check(g.collectBlips().filter((blip) => Math.hypot(blip.x - heli.x, blip.z - heli.z) < 1).length === 1, '雷达上标出直升机');
+      // 这段时间里警车还在往停着的玩家车上撞：数一数撞了几下
+      let rams = 0;
+      const emitFx = w.emitFx;
+      w.emitFx = (kind, x, y, z, ...rest) => {
+        if (kind === 'crash' && Math.hypot(x - car.pos.x, z - car.pos.z) < 6) rams++;
+        return emitFx.call(w, kind, x, y, z, ...rest);
+      };
+      nb.setWanted(0);
+      run(6.5);
+      delete w.emitFx;
+      g.draw(1 / 60);
+      check(police.helicopter === null && !view.group.visible && g.renderer.searchlight.intensity === 0 && rotorAt === null, '解除通缉：直升机飞走，画面与声音都收掉');
+      check(police.heat === 0 && police.stars === 0 && g.mode === 'playing', `通缉解除后警车又顶了玩家的车 ${rams} 下：停在原地挨撞不再涨回星级`);
+
+      // 五星：特警防暴车
+      nb.setWanted(5);
+      let vanSeen = false;
+      let deployedAt = -1;
+      let firstVan = null;
+      let replaced = false;
+      for (let t = 0; t < 60 && deployedAt < 0; t += 0.5) {
+        hold(5, 0.5);
+        const van = police.swatVan;
+        if (van) {
+          if (!firstVan) firstVan = van;
+          else if (van !== firstVan) replaced = true;
+          vanSeen = van.spec.id === 'swat' && van.passengers.filter(Boolean).length === 4;
+        }
+        if (vanSeen && !van) deployedAt = t;
+      }
+      check(vanSeen, '五星：特警防暴车出动，车里四名特警');
+      check(!replaced, '警车满员时也不会把赶路中的特警车当成多余的收走');
+      const swat = w.actors.filter((cop) => cop.role === 'cop' && cop.alive && !cop.vehicle && cop.maxHealth >= 220);
+      check(deployedAt >= 0 && swat.length >= 4, deployedAt >= 0 ? `特警车追到跟前后停下，四名特警下车（第 ${deployedAt.toFixed(1)} 秒，离玩家 ${swat.map((cop) => Math.hypot(cop.pos.x - a.pos.x, cop.pos.z - a.pos.z).toFixed(0)).join('、')} 米）` : '60 秒内特警车没有卸人');
+      hold(5, 4);
+      check(police.swatVan === null, '特警下车之后不会立刻再来一辆');
+      hold(5, 13);
+      check(police.swatVan !== null && police.swatVan !== firstVan && police.swatVan.passengers.filter(Boolean).length === 4, '隔了十几秒，下一辆特警车出动');
+      // 通缉解除：赶路中的特警车收队；再上五星还会来
+      nb.setWanted(0);
+      run(2);
+      check(police.swatVan === null && !w.vehicles.some((v) => v.spec.id === 'swat' && v.controller === 'police'), '通缉解除：赶路中的特警车收队');
+      hold(5, 15);
+      check(police.swatVan !== null, '再上五星：特警车还会来');
+      nb.setWanted(0);
+      run(1);
+      g.enterTitle();
+      g.draw(1 / 60);
+      check(police.helicopter === null && police.roadblock === null && police.swatVan === null && police.posts.size === 0, '回到标题：增援全部清空');
+    } finally {
+      w.onBusted = onBusted;
+    }
+  };
+
   const api = {
     /** 取走累计的结果并清零 */
     report() {
@@ -243,6 +399,8 @@
         for (let t = 0.5; t <= 30; t += 0.5) {
           run(0.5);
           if (g.mode !== 'playing') break;
+          // 这里等的是警车开到跟前，不是玩家能站多久：步警已经在近处开枪了，生命续着（站着的玩家能挨多久另外单独测）
+          a.health = a.maxHealth;
           for (const v of w.vehicles) {
             if (v.controller !== 'police') continue;
             for (const cop of v.passengers) {
@@ -330,6 +488,10 @@
         nb.teleport(lockup.x, lockup.z + 5);
         run(0.6);
         check(m.timer !== null && m.timer > 100, '取到货后开始限时（' + Number(m.timer?.toFixed(0)) + ' 秒）');
+        // 屏幕上的文字是在 draw() 的末尾写的，读之前画一帧；倒计时这一行在样式表里默认隐藏，要看计算后的样式
+        g.draw(1 / 60);
+        const timerNode = document.getElementById('timer');
+        check(getComputedStyle(timerNode).display !== 'none' && timerNode.getBoundingClientRect().height > 0, '屏幕上显示倒计时：' + timerNode.textContent);
         nb.teleport(place('taxiStand').x, place('taxiStand').z);
         run(0.6);
         check(m.completed.has('hot-delivery') && g.player.money === 1000, '限时送达：任务通过、奖励 $450');
@@ -453,9 +615,15 @@
         tap('KeyE');
         run(1.5);
         check(!!side.fare && w.actors.includes(side.fare?.passenger), '开始出租车任务：远处有乘客在等车，没有被回收');
+        // 读计算后的样式与实际尺寸：样式表里这一行默认是隐藏的，只看内联样式会被骗过
+        const timerShown = () => {
+          const timer = document.getElementById('timer');
+          const style = getComputedStyle(timer);
+          return style.display !== 'none' && style.visibility !== 'hidden' && timer.getBoundingClientRect().height > 0;
+        };
         const first = screen();
         check(first.objective.includes('去接乘客'), '目标文字显示在屏幕上：' + first.objective);
-        check(first.timer.style.display !== 'none' && /^\d+:\d\d$/.test(first.timer.textContent), '显示倒计时：' + first.timer.textContent);
+        check(timerShown() && /^\d+:\d\d$/.test(first.timer.textContent), '显示倒计时：' + first.timer.textContent);
         const boarding = [];
         for (let n = 0; n < 5 && side.fare; n++) {
           const passenger = side.fare.passenger;
@@ -497,7 +665,7 @@
         check(!!side.rampage && g.player.weapon === 'smg', '开始暴走挑战：拿到并端起冲锋枪');
         const rage = screen();
         check(rage.objective.includes('干掉 12 名'), '目标文字：' + rage.objective);
-        check(rage.timer.style.display !== 'none', '显示倒计时：' + rage.timer.textContent);
+        check(timerShown() && /^\d+:\d\d$/.test(rage.timer.textContent), '显示倒计时：' + rage.timer.textContent);
         run(4);
         check(side.rampage.spawned.filter((a) => a.alive).length >= 2, '对手不断出现（' + side.rampage.spawned.length + ' 个）');
         let before = g.player.money;
@@ -663,6 +831,183 @@
         id('btn-settings-back').click();
         check(g.mode === 'title' && !id('title').classList.contains('quiet'), '「返回」回到标题画面');
       });
+    },
+
+    englishUi() {
+      withGame('英文界面', () => {
+        nb.newGame();
+        g.hud.clearTransient();
+        run(1);
+        const id = (name) => document.getElementById(name);
+        const root = id('hud').parentElement;
+        const cjk = /[㐀-鿿豈-﫿]/;
+        /** 当前显示着的界面里还剩下的汉字（隐藏着的面板不算；语言选项上的「简体中文」在任何语言下都是原文，也不算） */
+        const leftover = () => {
+          const found = new Set();
+          const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+            if (node.parentElement && node.parentElement.getClientRects().length > 0 && cjk.test(node.data) && !node.parentElement.closest('#btn-set-zh')) found.add(node.data.trim());
+          }
+          return [...found];
+        };
+        const noChinese = (message) => check(leftover().length === 0, message + (leftover().length ? '，还剩：' + leftover().join('｜') : ''));
+        try {
+          tap('Escape');
+          run(0.1);
+          id('btn-pause-settings').click();
+          /** 两个语言选项，带 * 的是当前选中的 */
+          const languageOptions = () => [id('btn-set-zh'), id('btn-set-en')].map((button) => button.textContent + (button.classList.contains('on') ? '*' : '')).join(' | ');
+          check(languageOptions() === '简体中文* | English', '设置里语言是并排的两项，当前是简体中文：' + languageOptions());
+          // 点的本来就是当前语言：什么都不变
+          id('btn-set-zh').click();
+          check(g.settings.language === 'zh' && !root.classList.contains('en') && languageOptions() === '简体中文* | English', '点的就是当前语言时不变');
+          id('btn-set-en').click();
+          check(g.settings.language === 'en' && root.classList.contains('en') && languageOptions() === '简体中文 | English*', '设置里切到英文');
+          noChinese('设置面板里没有剩下汉字');
+          window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape' }));
+          check(g.mode === 'paused' && id('btn-quit').textContent === 'Quit to Title', '暂停菜单：「回到标题」变成 Quit to Title');
+          noChinese('暂停菜单里没有剩下汉字');
+          window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape' }));
+          run(0.3);
+          g.draw(1 / 60);
+          check(g.mode === 'playing' && id('objective').textContent === 'Go to the blue marker to start: Borrowed Wheels' && id('weapon-name').textContent === 'Fists', '抬头显示：任务提示与武器名是英文');
+          noChinese('抬头显示里没有剩下汉字');
+
+          const car = w.spawnVehicle('sports', -79.25, -60, 0);
+          nb.teleport(car.pos.x + 2.2, car.pos.z);
+          run(0.2);
+          tap('KeyF');
+          run(0.3);
+          g.draw(1 / 60);
+          check(g.player.vehicle === car && g.hud.noteTimers[g.hud.noteTimers.length - 1].node.textContent === 'Radio: NEON 104.5 · Synthwave', '电台通知是英文');
+          tap('KeyT');
+          check(g.hud.noteTimers[g.hud.noteTimers.length - 1].node.textContent === 'Radio: CORAL BAY 91.3 · Hip-hop', '切台的通知是英文');
+          tap('Slash');
+          run(0.1);
+          check(g.mode === 'help' && id('help').textContent.includes('Switch radio station (in a vehicle)'), '操作说明里有切换电台');
+          noChinese('操作说明里没有剩下汉字');
+          // 面板开着的时候玩法输入是停的，关面板要走菜单按键那条路
+          window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Slash' }));
+          run(0.1);
+          check(g.mode === 'playing', '关掉操作说明回到游戏');
+          tap('KeyM');
+          run(0.1);
+          g.draw(1 / 60);
+          check(g.mode === 'map', '打开全图');
+          noChinese('全图上没有剩下汉字');
+          window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape' }));
+          run(0.2);
+          g.enterTitle();
+          noChinese('标题画面里没有剩下汉字');
+          check(id('btn-new').textContent.includes('New') || id('title').textContent.includes('New'), '标题画面的菜单是英文');
+
+          // 切回中文
+          id('btn-settings').click();
+          id('btn-set-zh').click();
+          id('btn-settings-back').click();
+          check(g.settings.language === 'zh' && !root.classList.contains('en') && leftover().length > 0, '切回中文：界面上又是中文');
+        } finally {
+          // 留在英文的话，后面场景里核对文字的断言就都不准了
+          if (g.settings.language !== 'zh') g.setSetting('language', 'zh');
+        }
+      });
+    },
+
+    radio() {
+      withGame('车内电台', () => {
+        nb.newGame();
+        g.hud.clearTransient();
+        run(1);
+        const notes = () => g.hud.noteTimers.map((note) => note.text);
+        const last = () => notes()[notes().length - 1];
+        /** 电台是每帧画面刷新时交给音频系统的，所以要画一帧才看得到现在调到哪 */
+        let tuned = '还没画过';
+        const setRadio = g.audio.setRadio.bind(g.audio);
+        g.audio.setRadio = (station) => {
+          tuned = station;
+          return setRadio(station);
+        };
+        const screen = () => {
+          g.draw(1 / 60);
+          return tuned;
+        };
+        const KEY = 'neon-bay-save';
+
+        check(screen() === null, '步行时电台不响');
+        tap('KeyT');
+        run(0.1);
+        check(g.radioStation === 0 && last() === '电台只能在车里收听' && screen() === null, '步行时按 T：提示电台只能在车里收听');
+        const car = w.spawnVehicle('sports', -79.25, -60, 0);
+        nb.teleport(car.pos.x + 2.2, car.pos.z);
+        run(0.2);
+        tap('KeyF');
+        run(0.3);
+        check(g.player.vehicle === car && screen() === 0 && last() === '电台：NEON 104.5 · Synthwave', '坐进车里：电台打开，默认第一台，并报出台名');
+        check(g.audio.radioOn === true, '电台开着时引擎声让位');
+        tap('KeyT');
+        check(g.radioStation === 1 && screen() === 1 && last() === '电台：CORAL BAY 91.3 · Hip-hop', 'T：第二台');
+        tap('KeyT');
+        check(g.radioStation === 2 && screen() === 2 && last() === '电台：SUNSET PIER 101.9 · House', 'T：第三台');
+        tap('KeyT');
+        check(g.radioStation === null && screen() === null && g.audio.radioOn === false && last() === '电台已关闭', '再按 T：关掉，不响，引擎声恢复');
+        tap('KeyT');
+        check(g.radioStation === 0 && screen() === 0 && last() === '电台：NEON 104.5 · Synthwave', '关着时再按 T：从第一台重新开始');
+
+        tap('KeyT');
+        tap('KeyT');
+        tap('KeyT');
+        g.hud.clearTransient();
+        tap('KeyF');
+        run(0.3);
+        check(g.player.vehicle === null && screen() === null, '下车：电台不响');
+        nb.teleport(car.pos.x + 2.2, car.pos.z);
+        run(0.2);
+        tap('KeyF');
+        run(0.3);
+        check(g.player.vehicle === car && g.radioStation === null && screen() === null && !notes().some((text) => text.startsWith('电台：')), '关掉之后下车再上车：还是关着的，也不报台名');
+
+        tap('KeyT');
+        tap('Escape');
+        run(0.1);
+        // 这里不先画一帧：暂停的当下电台就该停，不能等到下一帧画面刷新（标签页在后台时没有画面刷新）
+        check(g.mode === 'paused' && tuned === null, '暂停：电台当下就停');
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape' }));
+        run(0.2);
+        check(g.mode === 'playing' && screen() === 0, '继续：接着播');
+        tap('KeyM');
+        run(0.1);
+        check(g.mode === 'map' && screen() === null, '看地图：电台停');
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape' }));
+        run(0.2);
+        check(g.mode === 'playing' && screen() === 0, '关掉地图：接着播');
+
+        // 存读档
+        tap('KeyT');
+        tap('KeyT');
+        g.save();
+        check(g.radioStation === 2 && JSON.parse(localStorage.getItem(KEY)).radio === 2, '存档里记着电台调在第几台');
+        g.enterTitle();
+        g.continueGame();
+        run(0.3);
+        check(g.mode === 'playing' && g.radioStation === 2 && screen() === null, '读档：台号回来了，人在车外所以不响');
+        const legacy = JSON.parse(localStorage.getItem(KEY));
+        delete legacy.radio;
+        localStorage.setItem(KEY, JSON.stringify(legacy));
+        g.enterTitle();
+        g.continueGame();
+        run(0.2);
+        check(g.radioStation === 0, '没有电台这一项的旧存档：按第一台算');
+        localStorage.setItem(KEY, JSON.stringify({ ...legacy, radio: -1 }));
+        g.enterTitle();
+        g.continueGame();
+        run(0.2);
+        check(g.radioStation === null, '存档里记着「关」：读档之后还是关着的');
+        g.radioStation = 0;
+      });
+    },
+
+    reinforcements() {
+      withGame('通缉升级后的增援', reinforcementsBody);
     },
 
     respawn() {

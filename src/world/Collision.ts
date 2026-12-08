@@ -237,9 +237,10 @@ export class CollisionWorld {
     let best: RayHit | null = null;
     let bestT = length;
 
-    // 2D 网格步进（XZ 平面）
+    // 2D 网格步进（XZ 平面）。起点落在网格之外（或者坐标无效）时直接算没有命中：取格子之前要检查，否则读到的是不存在的格子
     let cx = this.cellCoord(ox - this.originX);
     let cz = this.cellCoord(oz - this.originZ);
+    if (!(cx >= 0 && cx < this.cols && cz >= 0 && cz < this.rows)) return null;
     const stepX = ndx > 0 ? 1 : ndx < 0 ? -1 : 0;
     const stepZ = ndz > 0 ? 1 : ndz < 0 ? -1 : 0;
     const invDx = ndx !== 0 ? 1 / Math.abs(ndx) : Infinity;
